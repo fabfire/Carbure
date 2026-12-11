@@ -20,6 +20,10 @@ services:
       # The build context is the root of the project
       context: ..
       dockerfile: docker/Dockerfile
+      # Fresh base image and no layer cache: without them the "apk upgrade" layer is
+      # reused from the first build and the system packages never get their updates
+      pull: true
+      no_cache: true
     # No published port: the container is only reachable through Traefik. Uncomment for
     # a direct access (http://<unraid>:8080/), CARBURE_PORT when 8080 is taken.
     # ports:
