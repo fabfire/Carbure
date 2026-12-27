@@ -50,6 +50,32 @@ test('the balance read by a synchronization replaces the one shown (#652)', asyn
     await expect(balances.locator('.account-balance-total .account-balance-amount')).toHaveText(euros(1192.46));
 });
 
+test('an account hidden from the balances is neither on the home page nor in its total', async ({ adminPage: page, api }) => {
+    // Three accounts with a balance: 1 234.56, -42.10 and 5 000.00 (the hidden one)
+    for (const account_number of ['111', '00087654321']) {
+        const created = await api.post('/api/bank', { data: { account_number, bank_name: 'bnp', label: account_number === '111' ? 'Compte joint' : 'Prêt maison' } });
+        expect(created.ok()).toBeTruthy();
+        expect(await (await api.get(`/api/bank/sync?account=${account_number}%40bnp`)).text()).toContain('Synchronization complete');
+    }
+    await page.reload();
+    const balances = page.getByRole('region', { name: tr('balancesTitle') });
+    const total = balances.locator('.account-balance-total .account-balance-amount');
+    await expect(total).toHaveText(euros(6192.46));
+
+    const loan = (await (await api.get('/api/bank')).json()).find(a => a.account_number === '00087654321');
+    const hidden = await api.put('/api/bank', { data: { id: loan.id, account_number: loan.account_number, bank_name: 'bnp', in_balances: 0 } });
+    expect(hidden.ok()).toBeTruthy();
+    await page.reload();
+    await expect(total).toHaveText(euros(1192.46));
+    await expect(balances).not.toContainText('Prêt maison');
+
+    // Same accounts and same total in the Balances tab, grouped by owner
+    await page.getByRole('navigation', { name: tr('mainNavigation') }).getByRole('button', { name: tr('tabBalances') }).click();
+    await expect(page.locator('.balances-total .summary-value')).toHaveText(euros(1192.46));
+    await expect(page.locator('.balance-item')).toHaveCount(3); // fail@bank has no balance yet
+    await expect(page.locator('.balance-list')).not.toContainText('Prêt maison');
+});
+
 test('shows the icon and the color of the category of each transaction', async ({ adminPage: page }) => {
     // Icon of the category itself (not of its parent), as on the categories page
     await expect(row(page, 'CB SUPERMARCHE CASINO').locator('.transaction-icon .material-icons')).toHaveText('shopping_cart');

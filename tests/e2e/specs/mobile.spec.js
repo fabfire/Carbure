@@ -13,11 +13,12 @@ test('the bottom navigation replaces the tabs, the other tabs in its menu', asyn
     await bar.getByRole('button', { name: tr('tabBudget') }).click();
     await expect(bar.getByRole('button', { name: tr('tabBudget') })).toHaveAttribute('aria-current', 'page');
 
-    // "More": the tabs of the administrators, opened from it, the menu then closed
+    // "More": the balances and the tabs of the administrators, opened from it, the menu then closed
     const more = bar.getByRole('button', { name: tr('navMore') });
     await more.click();
     const menu = page.getByRole('dialog', { name: 'admin' });
-    await expect(menu.getByRole('button', { name: tr('tabRules') })).toBeFocused();
+    // The first one: the Balances tab, which every user has
+    await expect(menu.getByRole('button', { name: tr('tabBalances') })).toBeFocused();
     await menu.getByRole('button', { name: tr('tabRules') }).click();
     await expect(menu).toHaveCount(0);
     await expect(page.getByRole('heading', { name: tr('rulesCount', { count: 4 }) })).toBeVisible();
