@@ -7,10 +7,8 @@ data
 .phpunit.result.cache
 conf/*.ini
 !conf/prod.sample.ini
-docs
 tests
 CLAUDE.md
-TODO.md
 # Development tools (Composer: PHPStan, PHPUnit): the image has no Composer dependency
 vendor
 composer.json
@@ -18,5 +16,5 @@ composer.lock
 phpstan.neon
 phpunit.xml
 tools/phpstan
+tools/eslint
 tools/coverage-check.php
-mkdocs.yml

@@ -48,6 +48,38 @@ final class Woob {
      */
     private const UNSAFE_SETTING = '/[\x00-\x1f\x7f]|^`(.*`)?$/s';
 
+    /**
+     * Setting encrypted by Carbure (#532): the command that prints it, between backquotes.
+     * woob runs it to read the value (woob/core/backendscfg.py, DictWithCommands).
+     */
+    private const ENCRYPTED_SETTING = '/^`[^`]*carbure-secret[^` ]* (v1:[A-Za-z0-9+\/=]+)`$/';
+
+    /**
+     * Setting of a woob backend, "key = value" or "key: value" (RawConfigParser of woob),
+     * not "_module" and the other names woob keeps for itself: the key with its delimiter,
+     * the value, the spaces after it
+     */
+    private const SETTING_LINE = '/^((?!_)[A-Za-z0-9_]+[ \t]*[=:][ \t]*)(.*?)([ \t]*\r?)$/m';
+
+    /**
+     * Variable of the environment of woob holding the path of tools/carbure-secret.php,
+     * set by Carbure before each run of woob (protectCredentials())
+     */
+    public const SECRET_TOOL = 'CARBURE_SECRET_TOOL';
+
+    /**
+     * Command written before an encrypted value: the tool is found at run time, in
+     * SECRET_TOOL, else as "carbure-secret" on the PATH (woob run by hand in the Docker
+     * image). Never the path of the installation, which may move.
+     */
+    private const SECRET_COMMAND = '"${' . self::SECRET_TOOL . ':-carbure-secret}"';
+
+    /** Error of woob when the command of a setting fails (woob/core/backendscfg.py) */
+    private const DECRYPTION_FAILED = 'The call to the external tool failed';
+
+    /** Exit code and command of the setting that failed, in that error of woob (CalledProcessError) */
+    private const FAILED_COMMAND = "/Command '(.*)' returned non-zero exit status (\d+)/";
+
     /** Hint woob adds after an error: not its cause */
     private const DEBUG_HINT = '/^Use --debug option to print backtraces/';
 
@@ -73,21 +105,399 @@ final class Woob {
         $home = self::home();
         $dir = rtrim((string)$home, '/') . '/.config/woob';
         if ($home && is_dir($dir)) {
-            if ((fileperms($dir) & 0077) !== 0) {
+            if (self::openToOthers($dir)) {
                 @chmod($dir, 0700);
             }
             $backends = "$dir/backends";
-            if (is_file($backends) && (fileperms($backends) & 0077) !== 0) {
+            if (is_file($backends) && self::openToOthers($backends)) {
                 @chmod($backends, 0600);
-                clearstatcache(true, $backends);
-                if ((fileperms($backends) & 0077) !== 0) {
+                if (self::openToOthers($backends)) {
                     throw new Exception("$backends is readable by other users and its permissions cannot be changed "
                         . "(ACL of a NAS shared folder?): allow only its owner to read it (chmod 600)");
                 }
             }
         }
+        self::protectCredentials();
         // An unset woob_path gives an empty command, as before
         return (string)$woob_path;
+    }
+
+    /**
+     * Whether a file or directory can be read or written by its group or by other users,
+     * read again from the disk (the stat cache is cleared: a chmod may have just changed it)
+     *
+     * @param string $path Path of the file or directory
+     * @return bool True when a permission is granted beyond the owner
+     * @phpstan-impure
+     */
+    private static function openToOthers(string $path): bool
+    {
+        clearstatcache(true, $path);
+        return (fileperms($path) & 0077) !== 0;
+    }
+
+    /**
+     * Before woob runs: with a key (Secret), encrypt the credentials still in clear in the
+     * file of the banks (first start with a key, bank added by hand) and those encrypted
+     * with the previous key. The banks whose credentials cannot be decrypted (no key, or
+     * another one) are left out of each run of woob (unreadableBackends()). The commands
+     * written with the path of the installation by an older version are written again
+     * without it, with or without a key.
+     *
+     * A key that cannot be used (too short, unreadable file, no sodium extension) is
+     * logged and leaves the file as it is: it never stops woob here (removing a bank must
+     * stay possible); the runs that need to decrypt a credential fail with the reason.
+     *
+     * @return void
+     */
+    private static function protectCredentials(): void
+    {
+        // Where woob finds the tool that decrypts a credential (SECRET_COMMAND)
+        putenv(self::SECRET_TOOL . '=' . Config::get('install_dir') . '/tools/carbure-secret.php');
+        try {
+            $file = self::backendsFile();
+        } catch (Exception $e) {
+            return;
+        }
+        if (!is_file($file)) {
+            return;
+        }
+        $key = self::usableKey();
+        self::rewriteBackends($file, fn(string $content): string => self::encryptSettings($content, $key));
+    }
+
+    /**
+     * Whether the credentials can be encrypted, the reason logged when a key is configured
+     * but cannot be used: they would otherwise stay in clear without a word.
+     *
+     * @return bool True if a key is configured and usable
+     */
+    private static function usableKey(): bool
+    {
+        $problem = Secret::problem();
+        if ($problem !== null) {
+            Logger::error("woob: the bank credentials are not encrypted: " . $problem['message']);
+            return false;
+        }
+        try {
+            return Secret::available();
+        } catch (Exception $e) {
+            Logger::error("woob: the bank credentials are not encrypted: " . $e->getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * State of the encryption of the bank credentials, for the administrators.
+     *
+     * @return array{key: bool, problem: string|null, settings: int, encrypted: int, clear: int, undecryptable: int}
+     *         key: a key is configured; problem: why a configured key cannot be used
+     *         (Secret::KEY_UNREADABLE, Secret::SODIUM_MISSING), null if none; settings:
+     *         credentials and settings of the banks; encrypted: those encrypted by Carbure;
+     *         clear: those still in clear; undecryptable: encrypted with a key that is no
+     *         longer configured
+     * @throws Exception If the key is too short
+     */
+    public static function credentialsStatus(): array
+    {
+        $status = ['key' => Secret::available(), 'problem' => Secret::problem()['code'] ?? null,
+            'settings' => 0, 'encrypted' => 0, 'clear' => 0, 'undecryptable' => 0];
+        try {
+            $file = self::backendsFile();
+        } catch (Exception $e) {
+            return $status;
+        }
+        foreach (is_file($file) ? self::settingLines((string)@file_get_contents($file)) : [] as $value) {
+            $status['settings']++;
+            if (!preg_match(self::ENCRYPTED_SETTING, $value, $m)) {
+                // A command written by hand (password manager) is neither clear nor ours
+                $status['clear'] += (int)!str_starts_with($value, '`');
+                continue;
+            }
+            $status['encrypted']++;
+            $status['undecryptable'] += (int)($status['key'] && Secret::decrypt($m[1]) === null);
+        }
+        return $status;
+    }
+
+    /**
+     * Banks (woob backends) with a credential encrypted by Carbure that cannot be
+     * decrypted: no key configured, or not the key it was encrypted with (key rotated
+     * without the previous one, backup restored on another instance). woob runs the
+     * command of every setting of every bank it loads and stops on the first one that
+     * fails: these banks are left out of its runs, so that the others keep syncing (#561).
+     *
+     * @return list<string> The names of the backends
+     * @throws Exception If the key is too short
+     */
+    public static function unreadableBackends(): array
+    {
+        try {
+            $file = self::backendsFile();
+        } catch (Exception $e) {
+            return [];
+        }
+        $content = is_file($file) ? (string)@file_get_contents($file) : '';
+        if (!str_contains($content, 'carbure-secret')) {
+            return [];
+        }
+        $key = Secret::available();
+        $unreadable = [];
+        foreach (self::sectionContents($content) as $backend => $section) {
+            foreach (self::settingLines($section) as $value) {
+                if (preg_match(self::ENCRYPTED_SETTING, $value, $m) && (!$key || Secret::decrypt($m[1]) === null)) {
+                    $unreadable[] = $backend;
+                    break;
+                }
+            }
+        }
+        return $unreadable;
+    }
+
+    /**
+     * Content of each section (backend) of a configuration file of woob.
+     *
+     * @param string $content The content of the file
+     * @return array<string, string> The lines of each section, by name
+     */
+    private static function sectionContents(string $content): array
+    {
+        $sections = [];
+        $name = null;
+        foreach (explode("\n", $content) as $line) {
+            if (preg_match('/^\[(.+)\][ \t]*\r?$/', $line, $m)) {
+                $name = $m[1];
+                $sections[$name] = '';
+            } elseif ($name !== null) {
+                $sections[$name] .= "$line\n";
+            }
+        }
+        return $sections;
+    }
+
+    /**
+     * Option of woob leaving out the banks whose credentials cannot be decrypted, and
+     * refusal when the bank asked is one of them, with what to do.
+     *
+     * @param string|null $backend The bank the command is for, null for every bank
+     * @return string The option (" -e <names>"), or ''
+     * @throws Exception If the credentials of the bank asked cannot be decrypted
+     */
+    private static function readableOnly(?string $backend = null): string
+    {
+        $unreadable = self::unreadableBackends();
+        if ($backend !== null && in_array($backend, $unreadable, true)) {
+            throw new Exception("The credentials of the bank $backend cannot be decrypted: " . Secret::KEY . " is missing "
+                . "or is not the key they were encrypted with. Give that key back to Carbure, or connect the bank again");
+        }
+        if ($unreadable === []) {
+            return '';
+        }
+        Logger::warn("woob: bank(s) left out, their credentials cannot be decrypted: " . implode(', ', $unreadable));
+        return ' -e ' . escapeshellarg(implode(',', $unreadable));
+    }
+
+    /**
+     * Values of the settings of every backend of a file of woob (not "_module" and the
+     * other names woob keeps for itself).
+     *
+     * @param string $content The content of the file
+     * @return list<string> The values
+     */
+    private static function settingLines(string $content): array
+    {
+        preg_match_all(self::SETTING_LINE, $content, $matches);
+        return array_values(array_filter($matches[2], fn(string $value): bool => $value !== ''));
+    }
+
+    /**
+     * A file of woob with its credentials encrypted with the current key: the values in
+     * clear, and those encrypted with the previous key. A value that no key decrypts, or a
+     * command written by hand between backquotes, keeps its value. Without a key, only
+     * the command of the values already encrypted is written again (encryptedCommand()).
+     *
+     * @param string $content The content of the file
+     * @param bool   $key     A key is configured and usable
+     * @return string The content to write
+     */
+    private static function encryptSettings(string $content, bool $key = true): string
+    {
+        return (string)preg_replace_callback(self::SETTING_LINE,
+            fn(array $m): string => $m[1] . self::protectedValue($m[2], $key) . $m[3], $content);
+    }
+
+    /**
+     * Value of a setting as written in the file of woob after protectCredentials().
+     *
+     * @param string $value The value read in the file
+     * @param bool   $key   A key is configured and usable
+     * @return string The value to write
+     */
+    private static function protectedValue(string $value, bool $key): string
+    {
+        if (preg_match(self::ENCRYPTED_SETTING, $value, $encrypted)) {
+            $clear = $key && !Secret::isCurrent($encrypted[1]) ? Secret::decrypt($encrypted[1]) : null;
+            return $clear === null ? self::encryptedCommand($encrypted[1]) : self::encryptedSetting($clear);
+        }
+        return !$key || $value === '' || str_starts_with($value, '`') ? $value : self::encryptedSetting($value);
+    }
+
+    /**
+     * Setting written in the file of woob for an encrypted value: the command that
+     * prints it.
+     *
+     * @param string $value The clear value
+     * @return string The command between backquotes
+     */
+    private static function encryptedSetting(string $value): string
+    {
+        return self::encryptedCommand(Secret::encrypt($value));
+    }
+
+    /**
+     * Command between backquotes that prints an encrypted value. Only content generated
+     * by Carbure: SECRET_COMMAND and base64.
+     *
+     * @param string $encrypted The value given by Secret::encrypt()
+     * @return string The command between backquotes
+     */
+    private static function encryptedCommand(string $encrypted): string
+    {
+        return '`' . self::SECRET_COMMAND . ' ' . $encrypted . '`';
+    }
+
+    /**
+     * Rewrite the file of the woob backends through a function, locked meanwhile; left
+     * untouched when the function changes nothing. A failed write keeps the old file
+     * (logged): woob then runs on it as before.
+     *
+     * @param string                   $file    The configuration file of the woob backends
+     * @param callable(string): string $rewrite Gives the new content from the current one
+     * @return void
+     */
+    private static function rewriteBackends(string $file, callable $rewrite): void
+    {
+        try {
+            self::lockedBackends($file, false, function (string $content) use ($file, $rewrite): void {
+                $new = $rewrite($content);
+                if ($new !== $content) {
+                    self::replaceBackends($file, $new);
+                    Logger::info("woob: bank credentials encrypted (or their command updated) in the file of the banks");
+                }
+            });
+        } catch (Exception $e) {
+            Logger::error("woob: the bank credentials could not be encrypted, the file of the banks is kept as it was: "
+                . $e->getMessage());
+        }
+    }
+
+    /**
+     * Run a function on the content of the file of the woob backends, the file locked
+     * meanwhile. The file is replaced by a new one at each write (replaceBackends()): a
+     * process that was waiting for the lock of the old one opens the file again, so that
+     * it never reads nor writes a file already replaced.
+     *
+     * @param string                 $file   The configuration file of the woob backends
+     * @param bool                   $create Create the file (readable by its owner only) if missing
+     * @param callable(string): void $run    Called with the current content
+     * @return bool False if the file does not exist (and is not created)
+     * @throws Exception If the file cannot be opened or locked, or by the function
+     */
+    private static function lockedBackends(string $file, bool $create, callable $run): bool
+    {
+        for ($attempt = 0; $attempt < 10; $attempt++) {
+            $handle = self::openBackends($file, $create);
+            if ($handle === null) {
+                return false;
+            }
+            try {
+                if (!flock($handle, LOCK_EX)) {
+                    throw new Exception("Unable to lock $file");
+                }
+                if (!self::isCurrentFile($file, $handle)) {
+                    // Replaced while this process was waiting for the lock
+                    continue;
+                }
+                $run((string)stream_get_contents($handle));
+                return true;
+            } finally {
+                flock($handle, LOCK_UN);
+                fclose($handle);
+            }
+        }
+        throw new Exception("Unable to lock $file");
+    }
+
+    /**
+     * Open the file of the woob backends to lock it.
+     *
+     * @param string $file   The configuration file of the woob backends
+     * @param bool   $create Create it (readable by its owner only) if missing
+     * @return resource|null Null if it does not exist and is not created
+     * @throws Exception If it cannot be opened
+     */
+    private static function openBackends(string $file, bool $create): mixed
+    {
+        if (!$create && !is_file($file)) {
+            return null;
+        }
+        $handle = @fopen($file, $create ? 'c+' : 'r');
+        if ($handle === false) {
+            throw new Exception("Unable to open $file");
+        }
+        if ($create) {
+            // Readable by its owner only before any credential is written in it
+            @chmod($file, 0600);
+        }
+        return $handle;
+    }
+
+    /**
+     * Whether an open file is still the one at its path (not replaced since it was opened).
+     *
+     * @param string   $file   The path
+     * @param resource $handle The open file
+     * @return bool
+     */
+    private static function isCurrentFile(string $file, mixed $handle): bool
+    {
+        clearstatcache(true, $file);
+        $current = @stat($file);
+        $open = fstat($handle);
+        return $current !== false && $open !== false
+            && $current['ino'] === $open['ino'] && $current['dev'] === $open['dev'];
+    }
+
+    /**
+     * Replace the file of the woob backends at once: the new content is written to a
+     * temporary file next to it (readable by its owner only), then renamed over it. A
+     * full disk or a process stopped in the middle leaves the old file whole, never an
+     * empty or cut one (the credentials of every bank are in it). Called with the lock of
+     * lockedBackends().
+     *
+     * @param string $file    The configuration file of the woob backends
+     * @param string $content The new content
+     * @return void
+     * @throws Exception If the new file cannot be written (the old one is kept)
+     */
+    private static function replaceBackends(string $file, string $content): void
+    {
+        // A link (a file kept elsewhere) is followed: its target is replaced
+        $target = is_link($file) ? (realpath($file) ?: $file) : $file;
+        $temporary = dirname($target) . '/.' . basename($target) . '.' . bin2hex(random_bytes(6)) . '.tmp';
+        $handle = @fopen($temporary, 'x');
+        if ($handle === false) {
+            throw new Exception("Unable to write $file");
+        }
+        @chmod($temporary, 0600);
+        $written = @fwrite($handle, $content) === strlen($content) && fflush($handle);
+        // On the disk before the rename (some file systems of the NAS refuse it: not required)
+        @fsync($handle);
+        $written = fclose($handle) && $written;
+        if (!$written || !@rename($temporary, $target)) {
+            @unlink($temporary);
+            throw new Exception("Unable to write $file");
+        }
     }
 
     /**
@@ -105,14 +515,31 @@ final class Woob {
 
     /**
      * Whether a woob error asks a two-factor authentication, which woob only starts
-     * in interactive mode (a user who waits for it in the portal).
+     * in interactive mode (a user who waits for it in the portal): woob refused to start
+     * it, or a validation in the bank app was not done in time or was cancelled
+     * (appValidationFailed()).
      *
      * @param string|null $error The error message
      * @return bool
      */
     public static function needsTwoFactor(?string $error): bool
     {
-        return (bool)preg_match('/interactive mode to perform a two-factor authentication/i', (string)$error);
+        return (bool)preg_match('/interactive mode to perform a two-factor authentication/i', (string)$error)
+            || self::appValidationFailed($error);
+    }
+
+    /**
+     * Whether a woob error is a validation in the bank app that woob waited for in vain:
+     * not done in time (AppValidationExpired: 10 minutes with creditmutuel) or cancelled.
+     * Some modules (creditmutuel) start it even without a terminal, when the bank asks
+     * it again despite a validation still valid for woob (#470).
+     *
+     * @param string|null $error The error message
+     * @return bool
+     */
+    public static function appValidationFailed(?string $error): bool
+    {
+        return (bool)preg_match('/app validation has (expired|been cancelled)/i', (string)$error);
     }
 
     /**
@@ -146,7 +573,7 @@ final class Woob {
 
         $stderr = '';
         $stdout = self::executeWithHeartbeat($command, $stderr, true, $interactive ? $onMessage : null,
-            Config::get('woob_debug') ? $onDebug : null, $interactive);
+            Config::value('woob_debug') ? $onDebug : null, $interactive);
         $data = self::parseOutput($type, $stdout);
         self::failOnEmptyWithError($data, $stderr, "woob returned no data");
 
@@ -169,7 +596,7 @@ final class Woob {
     public static function listAccounts(?string $backend = null, bool $interactive = false, ?callable $onMessage = null): array
     {
         $woob_path = self::path();
-        $only = $backend === null ? '' : ' -b ' . escapeshellarg($backend);
+        $only = $backend === null ? self::readableOnly() : ' -b ' . escapeshellarg($backend) . self::readableOnly($backend);
         $command = "$woob_path bank list$only -f json" . self::loggingOptions();
         Logger::debug("Calling woob : $command");
 
@@ -195,7 +622,8 @@ final class Woob {
      * @param callable|null $onMessage   Receives each message of woob (interactive mode)
      * @param callable|null $onDebug     Receives each line of the debug logs of woob (woob_debug)
      * @param callable|null $onCommand   Receives the system command run (shown in the sync log)
-     * @return array<mixed> The account as listed by woob
+     * @return array<mixed> The account as listed by woob: id, balance, currency (when the bank
+     *               gives them)
      * @throws Exception If woob fails, or the account is not in the list
      */
     public static function findAccount(string $bankId, bool $interactive = false, ?callable $onMessage = null, ?callable $onDebug = null, ?callable $onCommand = null): array
@@ -204,8 +632,10 @@ final class Woob {
         if (str_starts_with($bankId, '-') || !preg_match(self::BACKEND_NAME, $backend)) {
             throw new Exception("Invalid bank account $bankId");
         }
-        // Only their id, balance and type: the check needs the id, the others are stored (Balances tab)
-        $command = self::path() . " bank list -b " . escapeshellarg($backend) . " -f json -s id,balance,type" . self::loggingOptions();
+        // Their id, the balance kept for the home page and the Balances tab (#652), and the
+        // type (the checking accounts are listed first)
+        $command = self::path() . " bank list -b " . escapeshellarg($backend) . self::readableOnly($backend) . " -f json -s id,balance,currency,type"
+            . self::loggingOptions();
         Logger::debug("Calling woob : $command");
         if ($onCommand !== null) {
             $onCommand($command);
@@ -213,7 +643,7 @@ final class Woob {
 
         $stderr = '';
         $stdout = self::executeWithHeartbeat($command, $stderr, true, $interactive ? $onMessage : null,
-            Config::get('woob_debug') ? $onDebug : null, $interactive);
+            Config::value('woob_debug') ? $onDebug : null, $interactive);
         $accounts = self::parseOutput('accounts', $stdout) ?? [];
         self::failOnEmptyWithError($accounts, $stderr, "woob returned no account");
 
@@ -486,7 +916,8 @@ final class Woob {
             if (!preg_match('/^[A-Za-z0-9_]{1,100}$/', (string)$key) || preg_match(self::UNSAFE_SETTING, $value)) {
                 throw new Exception("Invalid setting $key");
             }
-            $section .= strtolower((string)$key) . " = $value\n";
+            // Encrypted when a key is configured: the file then holds no credential
+            $section .= strtolower((string)$key) . " = " . (Secret::available() && $value !== '' ? self::encryptedSetting($value) : $value) . "\n";
         }
         return "$section\n";
     }
@@ -506,27 +937,125 @@ final class Woob {
         if (!is_dir($dir) && !@mkdir($dir, 0700, true)) {
             throw new Exception("Unable to create $dir");
         }
-        $handle = @fopen($file, 'c+');
-        if ($handle === false) {
-            throw new Exception("Unable to open $file");
-        }
-        try {
-            // Readable by its owner only before any credential is written in it
-            @chmod($file, 0600);
-            flock($handle, LOCK_EX);
-            $content = (string)stream_get_contents($handle);
+        self::lockedBackends($file, true, function (string $content) use ($file, $section): void {
             $name = substr($section, 1, (int)strpos($section, ']') - 1);
             if (in_array($name, self::sections($content), true)) {
                 throw new Exception("Backend \"$name\" already exists.");
             }
             $separator = $content !== '' && !str_ends_with($content, "\n") ? "\n" : '';
-            if (fwrite($handle, $separator . $section) === false || !fflush($handle)) {
-                throw new Exception("Unable to write $file");
+            self::replaceBackends($file, $content . $separator . $section);
+        });
+    }
+
+    /**
+     * Replace the settings of a backend already in the configuration file of woob (its
+     * credentials typed again: changed password, key lost), written as addBackend() writes
+     * them (encrypted when a key is configured, refused on more than one line or between
+     * backquotes). The settings woob keeps for itself (names starting with "_", other than
+     * "_module") are kept. The file is replaced at once, locked meanwhile.
+     *
+     * @param string $module  The woob module of the backend
+     * @param string $backend The backend name
+     * @param array<string, string> $params The settings: key => value
+     * @return string The previous section, to write it back (restoreBackend())
+     * @throws Exception If the backend is not in the file, or a setting or the file cannot be written
+     * @throws Error If the woob repository must be trusted first (409)
+     */
+    public static function updateBackend(string $module, string $backend, array $params): string
+    {
+        // Same checks as before running woob (repository trusted, file readable by its owner only)
+        self::path();
+        $previous = '';
+        // The settings are not logged: they contain the bank credentials
+        try {
+            $section = self::backendSection($module, $backend, $params);
+            $file = self::backendsFile();
+            $missing = "Backend \"$backend\" is not in the file of the banks";
+            $found = self::lockedBackends($file, false, function (string $content) use ($file, $backend, $section, $missing, &$previous): void {
+                $old = self::sectionContents($content)[$backend] ?? null;
+                if ($old === null) {
+                    throw new Exception($missing);
+                }
+                $previous = "[$backend]\n$old";
+                self::replaceBackends($file, self::withSection($content, $backend, self::withInternalSettings($section, $previous)));
+            });
+            if (!$found) {
+                throw new Exception($missing);
             }
-        } finally {
-            flock($handle, LOCK_UN);
-            fclose($handle);
+        } catch (Exception $e) {
+            Logger::error("woob could not update the backend $backend ($module)");
+            throw new Exception("woob could not update the bank: " . $e->getMessage());
         }
+        Logger::info("woob: credentials of the bank $backend updated");
+        return $previous;
+    }
+
+    /**
+     * Write back the section of a backend as it was before updateBackend() (the bank refused
+     * the new credentials): the credentials that worked are not lost to a typing error.
+     *
+     * @param string $backend The backend name
+     * @param string $section The previous section, as returned by updateBackend()
+     * @return void
+     */
+    public static function restoreBackend(string $backend, string $section): void
+    {
+        try {
+            $file = self::backendsFile();
+            self::lockedBackends($file, false, function (string $content) use ($file, $backend, $section): void {
+                if (in_array($backend, self::sections($content), true)) {
+                    self::replaceBackends($file, self::withSection($content, $backend, $section));
+                }
+            });
+        } catch (Exception $e) {
+            Logger::error("woob: the previous credentials of the bank $backend could not be written back: " . $e->getMessage());
+        }
+    }
+
+    /**
+     * A new section of a backend with the settings woob keeps for itself in its previous
+     * one (names starting with "_", other than "_module"), after its module.
+     *
+     * @param string $section  The new section ("[name]\n_module = ...\n...")
+     * @param string $previous The previous section
+     * @return string
+     */
+    private static function withInternalSettings(string $section, string $previous): string
+    {
+        preg_match_all('/^_(?!module\b)[A-Za-z0-9_]+[ \t]*[=:].*$/m', $previous, $matches);
+        if ($matches[0] === []) {
+            return $section;
+        }
+        $lines = explode("\n", $section, 3);
+        return "$lines[0]\n$lines[1]\n" . implode("\n", array_map('rtrim', $matches[0])) . "\n" . $lines[2];
+    }
+
+    /**
+     * A configuration file of woob with the section of a backend replaced, at its place.
+     *
+     * @param string $content The content of the file
+     * @param string $backend The backend name
+     * @param string $section The new section ("[name]\n...")
+     * @return string
+     */
+    private static function withSection(string $content, string $backend, string $section): string
+    {
+        $kept = [];
+        $inSection = false;
+        foreach (explode("\n", $content) as $line) {
+            if (preg_match('/^\[(.+)\][ \t]*\r?$/', $line, $m)) {
+                $inSection = $m[1] === $backend;
+                if ($inSection) {
+                    // Ends with an empty line, as woob writes it
+                    $kept[] = rtrim($section, "\n") . "\n";
+                }
+            }
+            if (!$inSection) {
+                $kept[] = $line;
+            }
+        }
+        $content = implode("\n", $kept);
+        return str_ends_with($content, "\n") ? $content : "$content\n";
     }
 
     /**
@@ -551,20 +1080,15 @@ final class Woob {
      */
     private static function removeSection(string $file, string $backend): void
     {
-        $handle = is_file($file) ? @fopen($file, 'c+') : false;
-        if ($handle === false) {
-            return;
+        try {
+            self::lockedBackends($file, false, function (string $content) use ($file, $backend): void {
+                if (in_array($backend, self::sections($content), true)) {
+                    self::replaceBackends($file, self::withoutSection($content, $backend));
+                }
+            });
+        } catch (Exception $e) {
+            Logger::error("woob: the bank $backend could not be removed from the file of the banks: " . $e->getMessage());
         }
-        flock($handle, LOCK_EX);
-        $content = (string)stream_get_contents($handle);
-        if (in_array($backend, self::sections($content), true)) {
-            ftruncate($handle, 0);
-            rewind($handle);
-            fwrite($handle, self::withoutSection($content, $backend));
-            fflush($handle);
-        }
-        flock($handle, LOCK_UN);
-        fclose($handle);
     }
 
     /**
@@ -679,8 +1203,68 @@ final class Woob {
     {
         if (!$data && preg_match(self::ERROR_LINE, self::withoutLogs($stderr))) {
             Logger::error($message, ["stderr" => self::loggedOutput($stderr)]);
+            self::failOnDecryption($stderr);
             throw new Exception($message . self::lastLine($stderr));
         }
+    }
+
+    /**
+     * Say what happened when woob could not read a credential encrypted by Carbure (its
+     * own error only tells that "the call to the external tool failed").
+     *
+     * @param string $stderr The error output of woob
+     * @return void
+     * @throws Exception If woob failed on the command of a setting
+     */
+    private static function failOnDecryption(string $stderr): void
+    {
+        if (str_contains($stderr, self::DECRYPTION_FAILED)) {
+            throw new Exception(self::decryptionError($stderr));
+        }
+    }
+
+    /**
+     * Cause of a failed command of a setting, from the error output of woob (the command
+     * writes its own errors there): a command written by hand, the key refused by
+     * tools/carbure-secret.php (exit code 2, its reason), the tool or php not found by the
+     * shell (126, 127), else the key missing or not the one of the value (1).
+     *
+     * @param string $stderr The error output of woob
+     * @return string The message
+     */
+    private static function decryptionError(string $stderr): string
+    {
+        $failed = preg_match(self::FAILED_COMMAND, $stderr, $m) === 1;
+        $status = $failed ? (int)$m[2] : 1;
+        if ($failed && !str_contains($m[1], 'carbure-secret')) {
+            return "A command written between backquotes in the file of the banks failed (exit code $status)";
+        }
+        if ($status === 2 && preg_match('/^carbure-secret: (.+)$/m', $stderr, $tool)) {
+            return "The bank credentials cannot be decrypted: " . trim($tool[1]);
+        }
+        if ($status === 126 || $status === 127) {
+            return "woob could not run the command that decrypts the bank credentials (exit code $status): the php command "
+                . "(command line, with the sodium extension) must be on the PATH of woob, and tools/carbure-secret.php "
+                . "executable" . self::shellError($stderr);
+        }
+        if ($status !== 1) {
+            return "The command that decrypts the bank credentials failed (exit code $status)";
+        }
+        return "The bank credentials cannot be decrypted: " . Secret::KEY . " is missing or is not the key "
+            . "they were encrypted with. Give that key back to Carbure, or connect the bank again";
+    }
+
+    /**
+     * Error of the shell or of env when a command cannot be run ("sh: 1: carbure-secret:
+     * not found", "env: 'php': No such file or directory").
+     *
+     * @param string $stderr The error output of woob
+     * @return string ": " followed by the line, or ''
+     */
+    private static function shellError(string $stderr): string
+    {
+        return preg_match('/^.*(?:not found|No such file or directory|Permission denied).*$/m', $stderr, $m)
+            ? ': ' . mb_substr(trim($m[0]), 0, 200) : '';
     }
 
     /**
@@ -707,7 +1291,7 @@ final class Woob {
      */
     private static function loggedOutput(string $stderr): string
     {
-        return Config::get('woob_debug') ? $stderr : substr(self::lastLine($stderr), 2);
+        return Config::value('woob_debug') ? $stderr : substr(self::lastLine($stderr), 2);
     }
 
     /**
@@ -716,15 +1300,16 @@ final class Woob {
      * @param string $type  The type of transactions to get (coming or history)
      * @param string $bankId The bank account identifier
      * @return string The full command to execute
-     * @throws Exception If the account would be read as an option by woob
+     * @throws Exception If the account would be read as an option by woob, or the credentials of
+     *                   its bank cannot be decrypted
      */
     private static function buildCommand(string $type, string $bankId): string
     {
         $woob_path = self::path();
-        $woob_transactions = Config::get('woob_transactions');
+        $woob_transactions = (int)Config::value('woob_transactions');
         // --auto-update refreshes the repositories after a crash of a module: woob would
         // trust the keyring of its repository by itself if none is trusted yet
-        $woob_auto_update = Config::get('woob_auto_update') && WoobRepository::isTrusted();
+        $woob_auto_update = Config::value('woob_auto_update') && WoobRepository::isTrusted();
 
         $auto_update_flag = $woob_auto_update ? " --auto-update" : "";
 
@@ -732,9 +1317,11 @@ final class Woob {
         if (str_starts_with($bankId, '-')) {
             throw new Exception("Invalid bank account $bankId");
         }
+        // woob loads every bank to read the one of the account: the unreadable ones left out
+        $readable = self::readableOnly(str_contains($bankId, '@') ? substr((string)strrchr($bankId, '@'), 1) : null);
         $bankId = escapeshellarg($bankId);
 
-        return "$woob_path bank $type $bankId --count $woob_transactions$auto_update_flag" . self::loggingOptions()
+        return "$woob_path bank $type $bankId$readable --count $woob_transactions$auto_update_flag" . self::loggingOptions()
             . " -f json -s date,rdate,amount,raw,label,type,category,card";
     }
 
@@ -747,10 +1334,10 @@ final class Woob {
      */
     private static function loggingOptions(): string
     {
-        if (Config::get('woob_debug')) {
+        if (Config::value('woob_debug')) {
             return self::LOGGING_OPTIONS['debug'];
         }
-        return self::LOGGING_OPTIONS[(string)Config::get('woob_logging')] ?? '';
+        return self::LOGGING_OPTIONS[(string)Config::value('woob_logging')] ?? '';
     }
 
     /**
@@ -904,15 +1491,17 @@ final class Woob {
      */
     private static function checkExitCode(int $return_var, string $stdout, string $stderr): void
     {
-        if (Config::get('woob_debug')) {
+        if (Config::value('woob_debug')) {
             Logger::debug("Woob stdout", ["stdout" => $stdout]);
             Logger::debug("Woob stderr", ["stderr" => $stderr]);
         }
 
         if ($return_var != 0) {
             // The whole output (accounts, transactions, pages of the bank) only with woob_debug
-            Logger::error("Error while calling woob (exit code: $return_var)", Config::get('woob_debug')
+            Logger::error("Error while calling woob (exit code: $return_var)", Config::value('woob_debug')
                 ? ["stdout" => $stdout, "stderr" => $stderr] : ["stderr" => self::loggedOutput($stderr)]);
+
+            self::failOnDecryption($stderr);
 
             // The last line of the error output usually gives the cause (e.g. a Python exception)
             throw new Exception("Error while calling woob (exit code: $return_var)" . self::lastLine($stderr));

@@ -258,14 +258,44 @@ export function createBudgetModule(getBudgetStore, getApiService) {
             },
 
             /**
-             * Budget status of an item: ok (green up to 105 %, a small overrun is tolerated)
-             * or over (> 105 %)
-             * @param {Object} item - Budget item
+             * Budget status of an item, as in the mobile apps: ok (green, within the budget),
+             * warn (orange, over by 5 % of the budget at most) or over (red, beyond). Read from
+             * the amounts, not from the rounded progress: 100.4 % is already an overrun
+             * @param {{budget: number|string, consummed: number|string}} item - Budget item
              * @returns {string}
              */
             budgetStatus(item) {
-                const progress = Number(item.progress) || 0;
-                return progress > 105 ? 'over' : 'ok';
+                // In cents: 1.05 times an amount is not exact in floating point
+                const cents = amount => Math.round((Number(amount) || 0) * 100);
+                const budget = cents(item.budget);
+                const spent = cents(item.consummed);
+                if (budget <= 0 || spent <= budget) {
+                    return 'ok';
+                }
+                return spent * 100 <= budget * 105 ? 'warn' : 'over';
+            },
+
+            /**
+             * An expense category whose month is a net credit (a refund larger than the
+             * spending): it consumes nothing, and the amount received is shown (#611)
+             * @param {Object} item - Budget item (net: signed sum of its transactions)
+             * @returns {boolean}
+             */
+            budgetCredit(item) {
+                return item.type === 'DEBIT' && Number(item.net) > 0;
+            },
+
+            /**
+             * Amount shown as spent on a budget card, signed for an expense category: "-" what
+             * it consumes, or "+" the amount received when it is in credit (no sign for zero)
+             * @param {Object} item - Budget item
+             * @returns {string}
+             */
+            budgetSpentText(item) {
+                const consumed = Number(item.consummed) || 0;
+                const signed = item.type === 'DEBIT' && consumed > 0 ? -consumed : consumed;
+                const amount = this.budgetCredit(item) ? '+' + this.formatAmount(item.net) : this.formatAmount(signed);
+                return `${amount} ${this.currencySymbol}`;
             },
 
             /**

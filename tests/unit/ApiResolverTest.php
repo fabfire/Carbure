@@ -56,12 +56,13 @@ class ApiResolverTest extends TestCase
         // Any new public route must be a deliberate decision
         // The MCP routes authenticate with an API token themselves; the OAuth routes are
         // the metadata, the registration, the authorization (sent to the portal) and the tokens;
-        // the second step of the login takes the challenge given by the first one (password)
+        // the second step of the login takes the challenge given by the first one (password);
+        // the sign-out only removes the session cookie, even of an expired session
         $this->assertSame([
             'GET /.well-known/oauth-authorization-server', 'GET /.well-known/oauth-protected-resource',
             'GET /.well-known/oauth-protected-resource/api/mcp', 'GET /bank/sync', 'GET /health', 'GET /mcp',
             'GET /oauth/authorize', 'POST /mcp', 'POST /oauth/register', 'POST /oauth/token', 'POST /user/login',
-            'POST /user/login/mfa',
+            'POST /user/login/mfa', 'POST /user/logout',
         ], $public);
     }
 
@@ -73,11 +74,14 @@ class ApiResolverTest extends TestCase
     private const ACCESS = [
         'DELETE /bank' => 'admin',
         'DELETE /bank/backend' => 'admin',
+        'DELETE /bank/balance/alert' => 'user',
         'DELETE /category' => 'admin',
         'DELETE /category/keyword' => 'admin',
         'DELETE /device' => 'user',
+        'DELETE /device/all' => 'admin',
         'DELETE /insight' => 'admin',
         'DELETE /insight/alert' => 'user',
+        'DELETE /rule' => 'admin',
         'DELETE /tag' => 'user',
         'DELETE /token' => 'user',
         'DELETE /transaction' => 'user',
@@ -85,6 +89,7 @@ class ApiResolverTest extends TestCase
         'DELETE /user/browser' => 'user',
         'DELETE /user/mfa' => 'user',
         'DELETE /user/mfa/browser' => 'user',
+        'DELETE /user/sessions' => 'user',
         'GET /.well-known/oauth-authorization-server' => 'public',
         'GET /.well-known/oauth-protected-resource' => 'public',
         'GET /.well-known/oauth-protected-resource/api/mcp' => 'public',
@@ -94,6 +99,7 @@ class ApiResolverTest extends TestCase
         'GET /bank' => 'user',
         'GET /bank/accounts' => 'admin',
         'GET /bank/backends' => 'admin',
+        'GET /bank/balance/alert' => 'user',
         'GET /bank/discover' => 'admin',
         'GET /bank/discover/interactive' => 'admin',
         'GET /bank/module' => 'admin',
@@ -117,16 +123,21 @@ class ApiResolverTest extends TestCase
         'GET /category/keyword/settings' => 'user',
         'GET /changes' => 'user',
         'GET /device' => 'user',
+        'GET /device/all' => 'admin',
         'GET /device/link' => 'user',
         'GET /health' => 'public',
         'GET /insight' => 'admin',
         'GET /insight/alert' => 'user',
         'GET /insight/disabled' => 'user',
+        'GET /lab' => 'admin',
+        'GET /lab/scamprint' => 'user',
         'GET /mcp' => 'public',
         'GET /mcp/settings' => 'user',
         'GET /oauth/authorize' => 'public',
         'GET /oauth/client' => 'user',
         'GET /purge' => 'admin',
+        'GET /rule' => 'user',
+        'GET /rule/count' => 'admin',
         'GET /system/config' => 'admin',
         'GET /system/logs' => 'admin',
         'GET /system/logs/entries' => 'admin',
@@ -166,6 +177,9 @@ class ApiResolverTest extends TestCase
         'POST /oauth/register' => 'public',
         'POST /oauth/token' => 'public',
         'POST /purge' => 'admin',
+        'POST /rule' => 'admin',
+        'POST /rule/apply' => 'admin',
+        'POST /rule/count' => 'admin',
         'POST /system/jwt-secret' => 'admin',
         'POST /system/migrate' => 'admin',
         'POST /system/push-register' => 'admin',
@@ -180,6 +194,7 @@ class ApiResolverTest extends TestCase
         'POST /user' => 'admin',
         'POST /user/login' => 'public',
         'POST /user/login/mfa' => 'public',
+        'POST /user/logout' => 'public',
         'POST /user/mfa/enable' => 'user',
         'POST /user/mfa/recovery-codes' => 'user',
         'POST /user/mfa/reset' => 'admin',
@@ -187,6 +202,8 @@ class ApiResolverTest extends TestCase
         'POST /user/unlock' => 'admin',
         'PUT /bank' => 'admin',
         'PUT /bank/backend' => 'admin',
+        'PUT /bank/backend/credentials' => 'admin',
+        'PUT /bank/balance/alert' => 'user',
         'PUT /budget/trends/charts' => 'admin',
         'PUT /category' => 'admin',
         'PUT /category/keyword' => 'admin',
@@ -195,7 +212,10 @@ class ApiResolverTest extends TestCase
         'PUT /insight/alert' => 'user',
         'PUT /insight/enabled' => 'user',
         'PUT /insight/order' => 'user',
+        'PUT /lab' => 'admin',
         'PUT /mcp/settings' => 'admin',
+        'PUT /rule' => 'admin',
+        'PUT /rule/order' => 'admin',
         'PUT /system/config' => 'admin',
         'PUT /tag' => 'user',
         'PUT /transaction' => 'user',
@@ -231,6 +251,67 @@ class ApiResolverTest extends TestCase
         $this->assertSame([], array_keys($removed), 'Routes of ApiResolverTest::ACCESS that no longer exist'
             . ' (the iOS app may still call them)');
         $this->assertSame(self::ACCESS, $access, 'The access level of a route changed: make it deliberate');
+    }
+
+    /**
+     * Write routes a read-only member (role viewer) may still call: they only write what
+     * belongs to the caller. Every other route but GET is refused to them.
+     */
+    private const SELF = [
+        'DELETE /bank/balance/alert',
+        'DELETE /device',
+        'DELETE /insight/alert',
+        'DELETE /token',
+        'DELETE /user/browser',
+        'DELETE /user/mfa',
+        'DELETE /user/mfa/browser',
+        'DELETE /user/sessions',
+        'POST /device',
+        'POST /device/push',
+        'POST /oauth/approve',
+        'POST /token',
+        'POST /user/mfa/enable',
+        'POST /user/mfa/recovery-codes',
+        'POST /user/mfa/setup',
+        'PUT /bank/balance/alert',
+        'PUT /insight/alert',
+        'PUT /user',
+        'PUT /user/notifications',
+    ];
+
+    public function testWriteRoutesOpenToAReadOnlyMember()
+    {
+        $self = [];
+        foreach (glob(__DIR__ . '/../../src/resources/*.php') as $file) {
+            $class = new ReflectionClass(ApiResolver::RESOURCES_NAMESPACE . basename($file, '.php'));
+            foreach ($class->getMethods() as $method) {
+                foreach ($method->getAttributes(ApiRoute::class) as $attribute) {
+                    $route = $attribute->newInstance();
+                    if ($route->self) {
+                        $self[] = $route->method . ' ' . $route->path;
+                        $this->assertSame('user', $route->access(), "$route->method $route->path");
+                    }
+                }
+            }
+        }
+        sort($self);
+        $this->assertSame(self::SELF, $self, 'A route was opened to (or closed for) the read-only members:'
+            . ' self: true only for a route that writes nothing but what belongs to the caller');
+    }
+
+    public function testARouteWritesHouseholdDataUnlessGetOrSelf()
+    {
+        $this->assertFalse((new ApiRoute('/x'))->writesHouseholdData());
+        $this->assertTrue((new ApiRoute('/x', method: 'POST', changes: []))->writesHouseholdData());
+        $this->assertTrue((new ApiRoute('/x', method: 'DELETE', admin: true, changes: []))->writesHouseholdData());
+        $this->assertFalse((new ApiRoute('/x', method: 'PUT', changes: [], self: true))->writesHouseholdData());
+    }
+
+    public function testCachedRoutesCarryTheSelfFlag()
+    {
+        ApiResolver::clearRouteCache();
+        $this->assertTrue(ApiResolver::findRoute('/user', 'PUT')['apiRoute']->self);
+        $this->assertFalse(ApiResolver::findRoute('/transaction', 'PUT')['apiRoute']->self);
     }
 
     public function testEveryWriteRouteDeclaresTheDataItChanges()

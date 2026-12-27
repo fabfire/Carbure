@@ -20,10 +20,13 @@
 
 namespace Carbure\Resources;
 
+use Carbure\Lib\ApiError;
 use Carbure\Lib\ApiRoute;
 use Carbure\Lib\Db;
 use Carbure\Lib\Jwt;
+use Carbure\Lib\Logger;
 use Carbure\Lib\Month;
+use Carbure\Lib\RuleConditions;
 use Carbure\Lib\Setting;
 use Carbure\Lib\Webservice;
 use Error;
@@ -39,7 +42,7 @@ final class Mcp {
     /**
      * Version of the server
      */
-    private const SERVER_VERSION = '1.2.0';
+    private const SERVER_VERSION = '1.3.0';
 
     /**
      * Web sites allowed to call the server from a browser, besides the server itself:
@@ -54,10 +57,28 @@ final class Mcp {
     private const METHOD_NOT_FOUND = -32601;
     private const INVALID_PARAMS = -32602;
 
+    /** Setting: the API token accepted in the URL (?token=), "1" or "0" (default) */
+    private const URL_TOKEN = 'mcp_url_token';
+
+    /** Setting: last day (Y-m-d) a valid API token was given in the URL, accepted or not */
+    private const URL_TOKEN_LAST_USED = 'mcp_url_token_last_used';
+
+    /**
+     * Headers of a response to a request authenticated with the ?token= parameter
+     * (RFC 9745): deprecated since 2026-11-27, and the page that explains what to use instead.
+     */
+    public const TOKEN_IN_URL_HEADERS = [
+        'Deprecation: @1795737600',
+        'Link: <https://carbure.org/mcp/#jeton-dans-lurl>; rel="deprecation"; type="text/html"',
+    ];
+
     /**
      * Most months a query is checked on by check_insight_query (each run has a time limit)
      */
     private const CHECK_MAX_MONTHS = 6;
+
+    /** Views of the tool get_trends: the monthly totals, every category of a type, the custom charts */
+    private const TREND_VIEWS = ['totals', 'categories', 'charts'];
 
     /**
      * Handle a JSON-RPC message of an MCP client.
@@ -71,7 +92,8 @@ final class Mcp {
      * @param mixed       $params  The parameters of the method (an object)
      * @param mixed       $result  Response of the client to a server request (unused)
      * @param mixed       $error   Error of the client to a server request (unused)
-     * @param string|null $token   API token, for the agents that cannot send a header
+     * @param string|null $token   API token in the URL (deprecated: the Authorization header
+     *                             or OAuth instead), for the agents that cannot send a header
      * @return string The JSON-RPC response, or '' (HTTP 202) for a notification
      * @throws Error If disabled (403), unauthenticated (401) or from another site (403)
      */
@@ -79,7 +101,7 @@ final class Mcp {
     public static function handle(mixed $jsonrpc = null, mixed $method = null, mixed $id = null, mixed $params = null, mixed $result = null, mixed $error = null, ?string $token = null): string
     {
         if (!self::enabled()) {
-            throw new Error("The MCP server is disabled: an administrator enables it in the AI agents tab", 403);
+            throw new ApiError("The MCP server is disabled: an administrator enables it in the AI agents tab", 403, 'mcp_disabled');
         }
         self::checkOrigin();
         self::authenticate($token);
@@ -144,25 +166,50 @@ final class Mcp {
     /**
      * State of the MCP server, for the AI agents tab.
      *
-     * @return array{enabled: bool} enabled
+     * @return array{enabled: bool, url_token: bool, url_token_last_used: string|null} enabled;
+     *               url_token: the API token is accepted in the URL (?token=);
+     *               url_token_last_used: last day (Y-m-d) an agent gave its token in the URL,
+     *               accepted or not, null if never
      */
     #[ApiRoute('/mcp/settings', method: 'GET')]
     public static function settings(): array
     {
-        return ['enabled' => self::enabled()];
+        return [
+            'enabled' => self::enabled(),
+            'url_token' => self::urlTokenAllowed(),
+            'url_token_last_used' => Setting::get(self::URL_TOKEN_LAST_USED) ?: null,
+        ];
     }
 
     /**
-     * Enable or disable the MCP server (administrators).
+     * Enable or disable the MCP server, or the token in the URL (administrators): only
+     * the settings sent are changed.
      *
-     * @param bool|int|string|null $enabled True to enable it (or "true", "1"...)
-     * @return array{enabled: bool} enabled
+     * @param bool|int|string|null $enabled   True to enable the server (or "true", "1"...)
+     * @param bool|int|string|null $url_token True to accept the API token in the URL
+     *                                        (?token=, deprecated; refused by default)
+     * @return array{enabled: bool, url_token: bool, url_token_last_used: string|null} The settings
      */
     #[ApiRoute('/mcp/settings', method: 'PUT', admin: true, changes: [])]
-    public static function updateSettings(bool|int|string|null $enabled): array
+    public static function updateSettings(bool|int|string|null $enabled = null, bool|int|string|null $url_token = null): array
     {
-        Setting::set('mcp_enabled', filter_var($enabled, FILTER_VALIDATE_BOOLEAN) ? '1' : '0');
-        return ['enabled' => self::enabled()];
+        foreach (['mcp_enabled' => $enabled, self::URL_TOKEN => $url_token] as $name => $value) {
+            if ($value !== null) {
+                Setting::set($name, filter_var($value, FILTER_VALIDATE_BOOLEAN) ? '1' : '0');
+            }
+        }
+        return self::settings();
+    }
+
+    /**
+     * Whether an API token is accepted in the URL (?token=): refused until an
+     * administrator allows it, for an agent that can send neither a header nor use OAuth.
+     *
+     * @return bool True if allowed
+     */
+    public static function urlTokenAllowed(): bool
+    {
+        return Setting::get(self::URL_TOKEN, '0') === '1';
     }
 
     /**
@@ -212,8 +259,8 @@ final class Mcp {
     }
 
     /**
-     * Authenticate the client with an API token or a JWT; the tools then run as
-     * this user.
+     * Authenticate the client with an API token or a JWT in the Authorization header, or
+     * an API token in the URL (deprecated); the tools then run as this user.
      *
      * @param string|null $queryToken API token given in the URL
      * @return int The user id
@@ -221,27 +268,110 @@ final class Mcp {
      */
     private static function authenticate(?string $queryToken = null): int
     {
-        $token = Jwt::getTokenFromHeader() ?: $queryToken;
+        $headerToken = Jwt::getTokenFromHeader();
+        $token = $headerToken ?: self::tokenFromUrl($queryToken);
         $userId = null;
         if ($token) {
             if (str_starts_with($token, ApiToken::PREFIX)) {
                 $userId = ApiToken::authenticate($token);
             } else {
-                $payload = Jwt::parseJwt($token);
-                $userId = $payload === false || !isset($payload->sub) ? null : (int)$payload->sub;
+                $userId = Jwt::authenticate($token);
             }
         }
 
         if ($userId === null) {
-            if (!headers_sent()) {
-                // Where the agents that only take an URL learn how to get a token (OAuth 2.1)
-                header('WWW-Authenticate: ' . OAuth::challenge());
-            }
-            throw new Error("Unauthorized - Invalid or missing API token", 401);
+            self::unauthorized("Unauthorized - Invalid or missing API token");
+        }
+        if (!$headerToken) {
+            // Only a valid token: the administrators see that an agent still uses the URL
+            self::recordUrlToken();
         }
 
         Jwt::actAs($userId);
         return $userId;
+    }
+
+    /**
+     * The token of the ?token= parameter, still accepted for the agents already configured
+     * with it but deprecated (an URL is written in the logs of the proxies, the history of
+     * the browsers, the screenshots of a configuration): a warning is logged (never the
+     * token) and the response has the Deprecation and Link headers. Only an API token is
+     * read there, never a session of the portal (30 days, the whole API).
+     *
+     * @param string|null $token The token passed as query parameter
+     * @return string|null The API token, null if there is none or if it is not one
+     */
+    private static function tokenFromUrl(?string $token): ?string
+    {
+        if ($token === null || $token === '') {
+            return null;
+        }
+        if (!str_starts_with($token, ApiToken::PREFIX)) {
+            Logger::warn("MCP: a token passed in the URL that is not an API token is refused");
+            return null;
+        }
+
+        if (!headers_sent()) {
+            foreach (self::TOKEN_IN_URL_HEADERS as $header) {
+                header($header);
+            }
+        }
+        if (!self::urlTokenAllowed()) {
+            self::refuseUrlToken($token);
+        }
+        Logger::warn("MCP: the API token passed in the URL is deprecated, use the Authorization header or OAuth");
+        return $token;
+    }
+
+    /**
+     * Refuse an API token given in the URL while the setting is off. A valid token is
+     * recorded first, so that the administrators see that an agent still uses the URL
+     * (the token itself is not marked as used: it was refused); an unknown one gets the
+     * usual 401. Both with the OAuth challenge, so that an agent able to connect with
+     * OAuth moves to it by itself (#564).
+     *
+     * @param string $token The API token of the URL
+     * @return never
+     * @throws Error Always (401)
+     */
+    private static function refuseUrlToken(string $token): never
+    {
+        if (ApiToken::authenticate($token, false) === null) {
+            self::unauthorized("Unauthorized - Invalid or missing API token");
+        }
+        Logger::warn("MCP: an API token passed in the URL is refused (setting off)");
+        self::recordUrlToken();
+        self::unauthorized("Unauthorized - The token in the URL is disabled: send it in the Authorization header or connect "
+            . "with OAuth, or ask an administrator to allow the token in the URL in the AI agents tab");
+    }
+
+    /**
+     * Answer 401 with the OAuth challenge: where the agents that only take an URL learn
+     * how to get a token (OAuth 2.1, RFC 9728).
+     *
+     * @param string $message The message of the error
+     * @return never
+     * @throws Error Always (401)
+     */
+    private static function unauthorized(string $message): never
+    {
+        if (!headers_sent()) {
+            header('WWW-Authenticate: ' . OAuth::challenge());
+        }
+        throw new Error($message, 401);
+    }
+
+    /**
+     * Remember the day an API token was given in the URL (one write a day).
+     *
+     * @return void
+     */
+    private static function recordUrlToken(): void
+    {
+        $today = date('Y-m-d');
+        if (Setting::get(self::URL_TOKEN_LAST_USED) !== $today) {
+            Setting::set(self::URL_TOKEN_LAST_USED, $today);
+        }
     }
 
     /**
@@ -337,17 +467,28 @@ final class Mcp {
             [
                 'name' => 'get_trends',
                 'title' => 'Monthly trends',
-                'description' => 'Monthly totals (oldest first): debit (expenses), credit (income), offBudget, planned budget and savings (net amount moved to the savings category).',
+                'description' => 'Monthly amounts over a period (oldest first). By default the totals: debit (expenses), credit (income), offBudget, planned budget and savings (net amount moved to the savings category). '
+                    . 'With category_id or insight_id: the series of that category (sub-categories included; amount and planned budget) or insight. '
+                    . 'view categories: the amounts of every category of a type, to compare them, largest total first. view charts: the custom charts of the Trends tab (type and id of their category or insight). '
+                    . 'The amounts of an expense category are positive when money is spent.',
                 'inputSchema' => ['type' => 'object', 'properties' => [
-                    'months' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 60, 'description' => 'Number of months (12 by default)'],
-                    'offset' => ['type' => 'integer', 'minimum' => 0, 'maximum' => 120, 'description' => 'Months between the current month and the last month of the period (0 by default)'],
+                    'months' => ['type' => 'integer', 'minimum' => 1, 'maximum' => Budget::MAX_TREND_MONTHS, 'description' => 'Number of months (12 by default)'],
+                    'offset' => ['type' => 'integer', 'minimum' => 0, 'maximum' => Budget::MAX_TREND_MONTHS, 'description' => 'Months between the current month and the last month of the period (0 by default)'],
+                    'category_id' => ['type' => 'integer', 'description' => 'Series of this category (see list_categories)'],
+                    'insight_id' => ['type' => 'integer', 'description' => 'Series of this insight (see get_insight_guide or view charts)'],
+                    'view' => ['type' => 'string', 'enum' => self::TREND_VIEWS, 'description' => 'totals by default; ignored with category_id or insight_id'],
+                    'type' => ['type' => 'string', 'enum' => TrendChart::CATEGORY_TYPES, 'description' => 'View categories: DEBIT (expenses, by default), CREDIT (incomes) or HORS-BUDGET (off-budget)'],
+                    'level' => ['type' => 'string', 'enum' => TrendChart::LEVELS, 'description' => 'View categories: top (main categories with their sub-categories, by default) or sub (each category alone)'],
                 ]],
                 'annotations' => $readOnly,
             ],
             [
                 'name' => 'list_rules',
                 'title' => 'Categorization rules',
-                'description' => 'Automatic categorization rules: a transaction whose label contains the keyword (and whose absolute amount equals the amount of the rule, when it has one) gets the category.',
+                'description' => 'Automatic categorization rules, in the order they are tried (the first matching rule gives its category): '
+                    . 'conditions on the label (contains, starts_with, ends_with, equals, not_contains), the absolute amount (=, <>, <, <=, >, >=) '
+                    . 'and the direction (debit, credit), all of them (match all) or at least one (match any). keyword and amount: those of a simple rule '
+                    . '(label contains the keyword, and absolute amount equal to the amount when not null), null otherwise.',
                 'inputSchema' => ['type' => 'object', 'properties' => new stdClass()],
                 'annotations' => $readOnly,
             ],
@@ -420,6 +561,35 @@ final class Mcp {
     }
 
     /**
+     * The tool get_trends: the monthly totals, the series of a category or of an insight,
+     * the comparison of the categories or the custom charts of the Trends tab.
+     *
+     * @param array<mixed> $arguments Its arguments
+     * @param int          $months    Number of months
+     * @param int          $offset    Months between the current month and the last month of the period
+     * @return array<mixed> The data
+     * @throws Error If an argument is invalid (400) or the category or the insight unknown (404)
+     */
+    private static function trends(array $arguments, int $months, int $offset): array
+    {
+        $text = fn(string $key, string $default): string => is_string($arguments[$key] ?? null) && $arguments[$key] !== '' ? $arguments[$key] : $default;
+        if (isset($arguments['category_id'], $arguments['insight_id'])) {
+            throw new Error("Send either category_id or insight_id", 400);
+        }
+        $id = $arguments['category_id'] ?? $arguments['insight_id'] ?? null;
+        if ($id !== null) {
+            $type = isset($arguments['category_id']) ? 'category' : 'insight';
+            return TrendChart::series($type, is_scalar($id) ? (string)$id : '', $months, $offset);
+        }
+        return match ($text('view', 'totals')) {
+            'totals' => Budget::getTrends($months, $offset),
+            'categories' => TrendChart::categories($months, $offset, $text('type', 'DEBIT'), $text('level', 'top')),
+            'charts' => TrendChart::get(),
+            default => throw new Error("Unknown view: expected " . implode(', ', self::TREND_VIEWS), 400),
+        };
+    }
+
+    /**
      * Run a tool.
      *
      * @param string       $name      The tool
@@ -448,12 +618,10 @@ final class Mcp {
                 return Budget::get($int('month'), $int('year'), $int('category_id', 0));
 
             case 'get_trends':
-                return Budget::getTrends($int('months', 12), $int('offset', 0));
+                return self::trends($arguments, $int('months', 12), $int('offset', 0));
 
             case 'list_rules':
-                return array_map(fn($rule) => ['keyword' => $rule['keyword'], 'category' => $rule['category_name'] ?? $rule['category'] ?? null,
-                    'amount' => $rule['amount'] ?? null],
-                    Category::getKeywords());
+                return array_map(fn(array $rule): array => self::rule($rule), Rule::all());
         }
         return self::runInsightTool($name, $arguments);
     }
@@ -484,7 +652,7 @@ final class Mcp {
 
     /**
      * The tool get_insight_guide: what an agent needs to write an insight query (the
-     * rules checked by Insight::validateQuery(), the data, examples of docs/insights.md)
+     * rules checked by Insight::validateQuery(), the data, examples of the insights page of carbure-org/Carbure-docs)
      * and the insights already defined, their query for an administrator.
      *
      * @return array<string, mixed> The guide
@@ -493,6 +661,7 @@ final class Mcp {
     {
         $admin = User::isAdmin();
         $insights = array_map(fn(array $insight): array => [
+            'id' => (int)$insight['id'],
             'name' => $insight['name'],
             'color' => $insight['color'],
             'icon' => $insight['icon'],
@@ -522,7 +691,9 @@ final class Mcp {
                     // The column exists once the migration 2026-11-19_transaction_comment is applied
                     . (Transaction::commentReady() ? ', comment (free text written by the household, NULL if none)' : ''),
                 'bank_transaction_category' => 'id, name, parent_category (0 = main category), type: DEBIT (expense), CREDIT (income) or HORS-BUDGET (off-budget: savings, internal transfers)',
-                'bank_transaction_category_keyword' => 'keyword, category, notify: categorization rules (a label containing the keyword gets the category)',
+                'bank_transaction_category_keyword' => 'keyword, category, notify, amount: copy of the simple categorization rules (a label containing the keyword, and of this absolute amount when it is not NULL, gets the category)',
+                'category_rule' => 'id, position, category, notify, match_mode (all: every condition, any: at least one), enabled: categorization rules, tried by position then id, the first matching one gives its category',
+                'category_rule_condition' => "rule (category_rule.id), field (label, amount, direction), operator (label: contains, starts_with, ends_with, equals, not_contains; amount, compared in absolute value: =, <>, <, <=, >, >=; direction: =), value (label text in upper case, amount such as 10.50, or debit / credit)",
                 'budget' => 'category, amount (planned, positive), date (first day of the month)',
                 'bank_account' => 'bank_name, account_number, label (name given to the account)',
                 'bank_backend' => 'name (woob backend), label: bank connections',
@@ -664,6 +835,20 @@ final class Mcp {
             'parent' => (int)$c['parent_category'] !== 0 && (int)$c['parent_category'] !== (int)$c['id'] ? ($names[$c['parent_category']] ?? null) : null,
             'type' => $c['type'],
         ], $categories);
+    }
+
+    /**
+     * A categorization rule for list_rules: keyword and amount of a simple rule (as before
+     * the rules with conditions), its category name, mode, conditions and state.
+     *
+     * @param array<string, mixed> $rule The rule (see Rule::get())
+     * @return array<string, mixed> keyword, amount, category, match, conditions, enabled
+     */
+    private static function rule(array $rule): array
+    {
+        $simple = RuleConditions::simple($rule);
+        return ['keyword' => $simple[0] ?? null, 'amount' => $simple[1] ?? null, 'category' => $rule['category_name'],
+            'match' => $rule['match'], 'conditions' => $rule['conditions'], 'enabled' => (int)$rule['enabled'] === 1];
     }
 
     /**

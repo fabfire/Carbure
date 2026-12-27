@@ -5,6 +5,7 @@ use Carbure\Lib\Config;
 use Carbure\Lib\Db;
 use Carbure\Lib\Logger;
 use Carbure\Lib\Messages;
+use Carbure\Lib\Schema;
 use Carbure\Lib\Webservice;
 use Carbure\Lib\Woob;
 use Carbure\Lib\WoobRepository;
@@ -34,7 +35,7 @@ class BankTest extends DatabaseTestCase
         // 111@bnp is followed twice (by two users): listed once
         $this->assertSame(['fail@bank', '111@bnp'], array_column($accounts, 'bankId'));
         $this->assertSame(['bankId' => '111@bnp', 'account_number' => '111', 'bank_name' => 'bnp', 'label' => null, 'manual' => false,
-            'owner' => null, 'balance' => null, 'balance_at' => null, 'in_balances' => true, 'deposit' => false],
+            'owner' => null, 'balance' => null, 'currency' => null, 'balance_at' => null, 'in_balances' => true, 'deposit' => false],
             array_diff_key($accounts[1], ['id' => true]));
         $this->assertGreaterThan(0, $accounts[1]['id']);
 
@@ -60,6 +61,45 @@ class BankTest extends DatabaseTestCase
 
         $this->assertTrue(Bank::delete($account['id']));
         $this->assertCount($before, Bank::accounts());
+    }
+
+    public function testTheTransactionsFollowTheAccountWhenItsNumberChanges()
+    {
+        // Left with the old number, they would be the same transaction as one of any
+        // other account and hide it at the next import (#565)
+        $this->loginAs(self::ADMIN);
+        $account = Bank::create('222', 'bnp');
+        $insert = "INSERT INTO bank_transaction (uuid, date, rdate, type, label, category, amount, pointed, bank_name, account_number, user)
+                   VALUES (?, '2026-11-02', '2026-11-02', 1, ?, 0, -10, 0, ?, ?, ?)";
+        Db::execute($insert, "ssssi", 'synced', 'SYNCED', 'bnp', '222', self::ADMIN);
+        // Imported from a file without its bank
+        Db::execute($insert, "ssssi", 'imported', 'IMPORTED', null, '222', self::ADMIN);
+        // Already saved under the new number: kept as they are
+        Db::execute($insert, "ssssi", 'both', 'OLD', 'bnp', '222', self::ADMIN);
+        Db::execute($insert, "ssssi", 'both', 'NEW', 'bnp', '333', self::ADMIN);
+        // Another bank with the same number: not this account
+        Db::execute($insert, "ssssi", 'other-bank', 'OTHER', 'cic', '222', self::ADMIN);
+        Db::query("INSERT INTO bank_transaction_deleted (uuid, account_number) VALUES ('gone', '222'), ('everywhere', '')");
+
+        Bank::update($account['id'], '333', 'bnp');
+
+        $rows = Db::select("SELECT label, bank_name, account_number FROM bank_transaction
+                            WHERE uuid IN ('synced', 'imported', 'both', 'other-bank') ORDER BY label")->fetch_all(MYSQLI_ASSOC);
+        $this->assertSame([
+            ['label' => 'IMPORTED', 'bank_name' => 'bnp', 'account_number' => '333'],
+            ['label' => 'NEW', 'bank_name' => 'bnp', 'account_number' => '333'],
+            ['label' => 'OLD', 'bank_name' => 'bnp', 'account_number' => '222'],
+            ['label' => 'OTHER', 'bank_name' => 'cic', 'account_number' => '222'],
+            ['label' => 'SYNCED', 'bank_name' => 'bnp', 'account_number' => '333'],
+        ], $rows);
+        $this->assertSame(['everywhere' => '', 'gone' => '333'],
+            array_column(Db::select("SELECT uuid, account_number FROM bank_transaction_deleted
+                                     WHERE uuid IN ('gone', 'everywhere') ORDER BY uuid")->fetch_all(MYSQLI_ASSOC), 'account_number', 'uuid'));
+
+        // Only the label changed: nothing moved
+        Bank::update($account['id'], '333', 'bnp', 'Joint');
+        $this->assertSame(3, (int)Db::queryOne("SELECT COUNT(*) AS n FROM bank_transaction
+                                                 WHERE account_number = '333' AND uuid IN ('synced', 'imported', 'both')", "")['n']);
     }
 
     public function testLabel()
@@ -133,9 +173,9 @@ class BankTest extends DatabaseTestCase
             ob_end_clean();
         }
 
-        // The balance woob lists for the account (fake woob: 250.00), with its date
+        // The balance woob lists for the account (fake woob: -42.10), with its date
         $accounts = array_column(Bank::get(), null, 'bankId');
-        $this->assertSame(250.0, $accounts['111@bnp']['balance']);
+        $this->assertSame(-42.1, $accounts['111@bnp']['balance']);
         $this->assertNotNull($accounts['111@bnp']['balance_at']);
         // Not synchronized: still unknown
         $this->assertNull($accounts['fail@bank']['balance']);
@@ -179,6 +219,42 @@ class BankTest extends DatabaseTestCase
         $this->assertSame(87.5, $balance());
     }
 
+    public function testASynchronizationKeepsTheOwnerAndTheHiddenAccount()
+    {
+        $this->loginAs(self::ADMIN);
+        $loan = Bank::create('DEMO0000001', 'bnp', 'Prêt maison');
+        Bank::update($loan['id'], 'DEMO0000001', 'bnp', null, 'Marie', 0);
+        $cash = Bank::createManual('Espèces', null, 'Paul');
+        Transaction::createManual($cash['id'], date('Y-m-d'), 'Retrait', 30);
+        $this->sync();
+
+        $accounts = array_column(Bank::get(), null, 'bankId');
+        $fields = fn(string $bankId) => array_map(fn($field) => $accounts[$bankId][$field], ['label', 'owner', 'balance', 'currency', 'in_balances']);
+        $this->assertSame(['Prêt maison', 'Marie', 1234.56, 'EUR', false], $fields('DEMO0000001@bnp'));
+        // A manual account: the sum of its transactions, in the currency of the instance
+        $this->assertSame(['Espèces', 'Paul', 30.0, null, true], $fields($cash['bankId']));
+    }
+
+    public function testBeforeTheMigrationOfTheForkTheAccountsAreStillListed()
+    {
+        // Base of the fork: the balance is there, its currency is not yet
+        Db::query("ALTER TABLE bank_account DROP COLUMN balance_currency");
+        Schema::forget();
+        try {
+            $this->loginAs(self::ADMIN);
+            $cash = Bank::createManual('Espèces');
+            Transaction::createManual($cash['id'], date('Y-m-d'), 'Retrait', 30);
+            $this->sync();
+            $this->assertSame('OK', array_column(Bank::accounts(), 'last_sync_status', 'bankId')['111@bnp']);
+            $accounts = array_column(Bank::get(), null, 'bankId');
+            $this->assertSame([null, null], [$accounts['111@bnp']['balance'], $accounts['111@bnp']['currency']]);
+            $this->assertSame(30.0, $accounts[$cash['bankId']]['balance']);
+        } finally {
+            Db::query("ALTER TABLE bank_account ADD COLUMN balance_currency char(3) DEFAULT NULL AFTER balance");
+            Schema::forget();
+        }
+    }
+
     public function testCreateDuplicateAndInvalid()
     {
         $this->loginAs(self::ADMIN);
@@ -212,7 +288,7 @@ class BankTest extends DatabaseTestCase
 
         $this->assertAdminOnly(['GET /bank/accounts', 'POST /bank', 'PUT /bank', 'DELETE /bank', 'GET /bank/backends',
             'GET /bank/modules', 'GET /bank/discover', 'GET /bank/discover/interactive', 'GET /bank/module', 'POST /bank/backend',
-            'PUT /bank/backend']);
+            'PUT /bank/backend', 'PUT /bank/backend/credentials']);
 
         // Refused before the method is called: the account is still there
         try {
@@ -545,6 +621,108 @@ class BankTest extends DatabaseTestCase
         }
     }
 
+    /** File of the banks with bnp (credentials encrypted with a lost key) before cic_pro */
+    private const CREDENTIALS_FILE = "[bnp]\n_module = bnp\n_enabled = true\nlogin = 111\n"
+        . "password = `\"\${CARBURE_SECRET_TOOL:-carbure-secret}\" v1:AAAA`\n\n[cic_pro]\n_module = cic\nlogin = jdoe\npassword = 654321\n";
+
+    public function testUpdateCredentials()
+    {
+        $this->loginAs(self::ADMIN);
+        $file = carbure_test_tmp('carbure-fake-woob-backends');
+        file_put_contents($file, self::CREDENTIALS_FILE);
+        Bank::renameBackend('bnp', 'Compte joint');
+        $followed = (int)Db::queryOne("SELECT COUNT(*) AS n FROM bank_account WHERE bank_name = 'bnp'", "")['n'];
+        try {
+            $result = Bank::updateCredentials('bnp', ['login' => '12345678', 'password' => '123456']);
+            $this->assertSame('bnp', $result['backend']);
+            $this->assertFalse($result['two_factor']);
+            $this->assertSame(['DEMO0000001@bnp', '00087654321@bnp'], array_column($result['accounts'], 'bankId'));
+            // Its section rewritten at its place, with every setting of the module and what
+            // woob keeps for itself; the other bank untouched
+            $this->assertSame("[bnp]\n_module = bnp\n_enabled = true\nlogin = 12345678\npassword = 123456\nrotating_password = n\nwebsite = pp\n\n"
+                . "[cic_pro]\n_module = cic\nlogin = jdoe\npassword = 654321\n", file_get_contents($file));
+            $this->assertSame(0600, fileperms($file) & 0777);
+            // Its name and its followed accounts kept
+            $this->assertSame('Compte joint', Db::queryOne("SELECT label FROM bank_backend WHERE name = 'bnp'", "")['label']);
+            $this->assertSame($followed, (int)Db::queryOne("SELECT COUNT(*) AS n FROM bank_account WHERE bank_name = 'bnp'", "")['n']);
+        } finally {
+            @unlink($file);
+        }
+    }
+
+    public function testUpdateCredentialsRefusedKeepsThePreviousOnes()
+    {
+        $this->loginAs(self::ADMIN);
+        $file = carbure_test_tmp('carbure-fake-woob-backends');
+        $removed = carbure_test_tmp('carbure-fake-woob-removed');
+        @unlink($removed);
+        file_put_contents($file, self::CREDENTIALS_FILE);
+        try {
+            Bank::updateCredentials('bnp', ['login' => 'wrong', 'password' => '123456']);
+            $this->fail('Wrong credentials accepted');
+        } catch (ApiError $e) {
+            $this->assertSame(400, $e->getCode());
+            $this->assertSame('bank_credentials_refused', $e->getErrorCode());
+            // A typing error does not lose the credentials that worked, nor the bank
+            $this->assertSame(self::CREDENTIALS_FILE, file_get_contents($file));
+            $this->assertFileDoesNotExist($removed);
+        } finally {
+            @unlink($file);
+        }
+    }
+
+    public function testUpdateCredentialsOfABankAskingATwoFactorAuthentication()
+    {
+        $this->loginAs(self::ADMIN);
+        $file = carbure_test_tmp('carbure-fake-woob-backends');
+        file_put_contents($file, self::CREDENTIALS_FILE);
+        try {
+            $this->assertSame(['backend' => 'bnp', 'accounts' => [], 'two_factor' => true],
+                Bank::updateCredentials('bnp', ['login' => '2fa', 'password' => '123456']));
+            $this->assertStringStartsWith("[bnp]\n_module = bnp\n_enabled = true\nlogin = 2fa\n", (string)file_get_contents($file));
+        } finally {
+            @unlink($file);
+        }
+    }
+
+    public function testUpdateCredentialsValidation()
+    {
+        $this->loginAs(self::ADMIN);
+        $file = carbure_test_tmp('carbure-fake-woob-backends');
+        file_put_contents($file, self::CREDENTIALS_FILE);
+        try {
+            foreach ([
+                ['Bad Name', ['login' => '1', 'password' => '123456'], 400, 'bank_name_invalid'],
+                ['unknown', ['login' => '1', 'password' => '123456'], 404, 'bank_not_configured'],
+                ['bnp', ['login' => '12345678'], 400, 'bank_setting_missing'],
+                ['bnp', ['login' => '12345678', 'password' => 'abc'], 400, 'bank_setting_format_invalid'],
+                // Between backquotes, woob would run it as a command
+                ['bnp', ['login' => '`id`', 'password' => '123456'], 400, 'bank_credentials_not_saved'],
+            ] as [$backend, $settings, $code, $errorCode]) {
+                try {
+                    Bank::updateCredentials($backend, $settings);
+                    $this->fail("Accepted $backend " . json_encode($settings));
+                } catch (ApiError $e) {
+                    $this->assertSame([$code, $errorCode], [$e->getCode(), $e->getErrorCode()], json_encode($settings));
+                }
+            }
+            $this->assertSame(self::CREDENTIALS_FILE, file_get_contents($file));
+
+            // Listed by woob but not in the file Carbure writes: nothing written
+            file_put_contents($file, "[other]\n_module = cic\n");
+            try {
+                Bank::updateCredentials('cic_pro', ['login' => 'jdoe', 'password' => '123456']);
+                $this->fail('Written');
+            } catch (ApiError $e) {
+                $this->assertSame('bank_credentials_not_saved', $e->getErrorCode());
+                $this->assertStringContainsString('is not in the file of the banks', $e->getMessage());
+            }
+            $this->assertSame("[other]\n_module = cic\n", file_get_contents($file));
+        } finally {
+            @unlink($file);
+        }
+    }
+
     public function testCreateBackendValidation()
     {
         $this->loginAs(self::ADMIN);
@@ -692,6 +870,57 @@ class BankTest extends DatabaseTestCase
         $this->assertNotEmpty($accounts['fail@bank']['last_sync_message']);
     }
 
+    public function testSyncKeepsTheBalanceOfEachAccount()
+    {
+        $this->loginAs(self::ADMIN);
+        $this->sync();
+
+        // Read by the listing of the accounts that starts the synchronization (#652)
+        $this->loginAs(self::USER);
+        $accounts = array_column(Bank::get(), null, 'bankId');
+        $this->assertSame(-42.1, $accounts['111@bnp']['balance']);
+        $this->assertSame('EUR', $accounts['111@bnp']['currency']);
+        $this->assertNotNull($accounts['111@bnp']['balance_at']);
+        // The synchronization failed before the listing: no balance
+        $this->assertNull($accounts['fail@bank']['balance']);
+        $this->assertNull($accounts['fail@bank']['balance_at']);
+    }
+
+    public function testABalanceTheBankDoesNotGiveKeepsThePreviousOne()
+    {
+        $this->loginAs(self::ADMIN);
+        Bank::create('222', 'bnp');
+        Bank::create('333', 'bnp');
+        Db::execute("UPDATE bank_account SET balance = 10.5, balance_currency = 'EUR', balance_at = '2026-01-02 03:04:05'
+                     WHERE account_number IN ('222', '333')", "");
+        $this->sync();
+
+        $accounts = array_column(Bank::get(), null, 'bankId');
+        // 222: woob lists a balance it could not read; 333: no balance at all
+        foreach (['222@bnp', '333@bnp'] as $bankId) {
+            $this->assertSame(10.5, $accounts[$bankId]['balance'], $bankId);
+            $this->assertSame('2026-01-02 03:04:05', $accounts[$bankId]['balance_at'], $bankId);
+        }
+    }
+
+    public function testBeforeTheMigrationTheAccountsHaveNoBalance()
+    {
+        Db::query("ALTER TABLE bank_account DROP COLUMN balance, DROP COLUMN balance_currency, DROP COLUMN balance_at");
+        Schema::forget();
+        try {
+            $this->loginAs(self::ADMIN);
+            $this->sync();
+            $accounts = array_column(Bank::get(), null, 'bankId');
+            $this->assertSame('OK', array_column(Bank::accounts(), 'last_sync_status', 'bankId')['111@bnp']);
+            $this->assertNull($accounts['111@bnp']['balance']);
+            $this->assertNull($accounts['111@bnp']['balance_at']);
+        } finally {
+            Db::query("ALTER TABLE bank_account ADD COLUMN balance decimal(15,2) DEFAULT NULL,
+                       ADD COLUMN balance_currency char(3) DEFAULT NULL, ADD COLUMN balance_at datetime DEFAULT NULL");
+            Schema::forget();
+        }
+    }
+
     public function testSyncOneAccount()
     {
         $this->loginAs(self::ADMIN);
@@ -704,7 +933,7 @@ class BankTest extends DatabaseTestCase
         $this->assertStringContainsString('Syncing 111@bnp', $output);
         $this->assertStringNotContainsString('fail@bank', $output);
         // The system command of each step, in the progress: the accounts listed first (#43)
-        $this->assertMatchesRegularExpression("/data: Syncing 111@bnp \\(accounts\\).*data: Woob command 111@bnp: .* bank list -b 'bnp' -f json -s id"
+        $this->assertMatchesRegularExpression("/data: Syncing 111@bnp \\(accounts\\).*data: Woob command 111@bnp: .* bank list -b 'bnp' -f json -s id,balance,currency"
             . ".*data: Syncing 111@bnp \\(coming\\)/s", $output);
         $this->assertMatchesRegularExpression("/data: Woob command 111@bnp: .* bank coming '111@bnp' --count/", $output);
         $this->assertMatchesRegularExpression("/data: Woob command 111@bnp: .* bank history '111@bnp' --count/", $output);
@@ -726,7 +955,7 @@ class BankTest extends DatabaseTestCase
         }
 
         // Neither its coming transactions nor its history asked: the error of the list
-        $this->assertStringContainsString('data: Error syncing unlisted@bnp: Account unlisted@bnp not in the 16 account(s) listed by woob for bnp', $output);
+        $this->assertStringContainsString('data: Error syncing unlisted@bnp: Account unlisted@bnp not in the 17 account(s) listed by woob for bnp', $output);
         $this->assertStringNotContainsString('(coming)', $output);
         $this->assertStringNotContainsString('(history)', $output);
         $accounts = array_column(Bank::accounts(), null, 'bankId');
@@ -827,6 +1056,7 @@ class BankTest extends DatabaseTestCase
         Db::query("INSERT INTO bank_account (bank_name, account_number, user_id) VALUES ('bank', 'labelonly', " . self::ADMIN . ")");
         [$byHand, $byRule] = array_map('intval', array_column(Db::select("SELECT id FROM bank_transaction_category WHERE id > 0 ORDER BY id LIMIT 2")->fetch_all(MYSQLI_ASSOC), 'id'));
         Db::execute("INSERT INTO bank_transaction_category_keyword (keyword, category) VALUES ('CARREFOUR', ?)", "i", $byRule);
+        $this->keywordsChanged();
         // Saved without a label by a previous version: the module only fills label (#328)
         $month = date('Y-m');
         $insert = "INSERT INTO bank_transaction (uuid, date, rdate, type, label, category, amount, pointed, bank_name, account_number, user)
@@ -926,6 +1156,27 @@ class BankTest extends DatabaseTestCase
         $titles = array_map(fn($r) => $r['payload']['aps']['alert']['title'], FakePushRelay::requests());
         $this->assertContains(Messages::t('fr', 'sync_success_title'), $titles);
         $this->assertNotContains(Messages::t('fr', 'sync_2fa_title'), $titles);
+    }
+
+    public function testScheduledSyncDoesNotRetryAValidationWaitedForInVain()
+    {
+        // woob already waited for the validation in the bank app (creditmutuel, #470)
+        Db::query("INSERT INTO bank_account (bank_name, account_number, user_id) VALUES ('bank', 'expired', " . self::ADMIN . ")");
+
+        [$output, $waited] = $this->scheduledSync('expired@bank', 1);
+        $this->assertStringContainsString('data: Error syncing expired@bank: Error while calling woob (exit code: 1): Error(bank): The app validation has expired', $output);
+        $this->assertStringNotContainsString('Waiting for a validation', $output);
+        $this->assertSame(0, $waited);
+        // The history would wait for the validation again
+        $this->assertStringNotContainsString('Syncing expired@bank (history)', $output);
+        $this->assertStringNotContainsString('Coming failed expired@bank', $output);
+
+        // The household is asked to approve the connection in the portal
+        $account = array_column(Bank::accounts(), null, 'bankId')['expired@bank'];
+        $this->assertSame('ERROR', $account['last_sync_status']);
+        $this->assertTrue(Woob::needsTwoFactor($account['last_sync_message']));
+        $titles = array_map(fn($r) => $r['payload']['aps']['alert']['title'], FakePushRelay::requests());
+        $this->assertSame(1, count(array_filter($titles, fn($t) => $t === Messages::t('fr', 'sync_2fa_title'))));
     }
 
     public function testScheduledSyncRecordsTheValidationWhenTheRetriesRunOut()
@@ -1258,6 +1509,7 @@ class BankTest extends DatabaseTestCase
     public function testRuleNotification()
     {
         Db::query("UPDATE bank_transaction_category_keyword SET notify = 1 WHERE keyword = 'EDF'");
+        $this->keywordsChanged();
         $sent = Bank::alertRuleMatches([
             ['label' => 'PRLV SEPA EDF', 'amount' => -50.0],
             ['label' => 'CB BOULANGERIE', 'amount' => -3.2],
@@ -1271,6 +1523,7 @@ class BankTest extends DatabaseTestCase
     public function testRuleWithAmountNotifiesOnlyItsAmount()
     {
         Db::query("INSERT INTO bank_transaction_category_keyword (keyword, category, notify, amount) VALUES ('PAYPAL', 1, 1, 10.00)");
+        $this->keywordsChanged();
         $this->assertSame(0, Bank::alertRuleMatches([['label' => 'PAYPAL EUROPE', 'amount' => -25.0]]));
         $this->assertGreaterThan(0, Bank::alertRuleMatches([['label' => 'PAYPAL EUROPE', 'amount' => -10.0]]));
     }

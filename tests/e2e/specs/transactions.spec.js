@@ -19,6 +19,37 @@ test('lists the transactions of the month under the search bar (#413)', async ({
     await expect(row(page, 'CB SUPERMARCHE CASINO').locator('.category-chip')).toHaveText('Supermarché');
 });
 
+test('shows the balance of the synchronized accounts above the transactions (#652)', async ({ adminPage: page }) => {
+    const balances = page.getByRole('region', { name: tr('balancesTitle') });
+    await expect(balances).toBeVisible();
+    // One card per account with a balance: not fail@bank, never synchronized
+    const cards = balances.locator('.account-balance');
+    await expect(cards).toHaveCount(1);
+    await expect(cards.first().locator('.account-balance-name')).toHaveText('DEMO0000001');
+    await expect(cards.first().locator('.account-balance-amount')).toHaveText(euros(1234.56));
+    // Compact card: a short date shown, the full sentence for screen readers and in the tooltip
+    const date = cards.first().locator('.account-balance-date');
+    await expect(date).toContainText(tr('balanceUpdated', { date: '' }).trim());
+    await expect(date).toHaveAttribute('title', new RegExp(tr('balanceUpdated', { date: '' }).trim()));
+    // One account: no total
+    await expect(balances.locator('.account-balance-total')).toHaveCount(0);
+});
+
+test('the balance read by a synchronization replaces the one shown (#652)', async ({ adminPage: page, api }) => {
+    // A second followed account, with its own name: the fake woob gives -42.10 € for 111@bnp
+    expect((await api.post('/api/bank', { data: { account_number: '111', bank_name: 'bnp', label: 'Compte joint' } })).ok()).toBeTruthy();
+    const sync = await api.get('/api/bank/sync?account=111%40bnp');
+    expect(await sync.text()).toContain('Synchronization complete');
+
+    await page.reload();
+    const balances = page.getByRole('region', { name: tr('balancesTitle') });
+    const joint = balances.locator('.account-balance').filter({ hasText: 'Compte joint' });
+    await expect(joint.locator('.account-balance-amount')).toHaveText(euros(-42.1));
+    await expect(joint.locator('.account-balance-amount')).toHaveClass(/negative/);
+    // Two accounts in euros: their total
+    await expect(balances.locator('.account-balance-total .account-balance-amount')).toHaveText(euros(1192.46));
+});
+
 test('shows the icon and the color of the category of each transaction', async ({ adminPage: page }) => {
     // Icon of the category itself (not of its parent), as on the categories page
     await expect(row(page, 'CB SUPERMARCHE CASINO').locator('.transaction-icon .material-icons')).toHaveText('shopping_cart');
@@ -65,6 +96,23 @@ test('searches the transactions of every month by label', async ({ adminPage: pa
 
     await page.getByRole('searchbox', { name: tr('searchPlaceholder') }).fill('INTROUVABLE');
     await expect(page.locator('.transactions-hint')).toHaveText(tr('noSearchResults'));
+});
+
+test('searches the transactions of an amount typed in the search bar (#613)', async ({ adminPage: page }) => {
+    const search = page.getByRole('searchbox', { name: tr('searchPlaceholder') });
+    await search.fill('82,40');
+    await expect(page.locator('.transaction-item')).toHaveCount(1);
+    await expect(page.locator('.transaction-item')).toContainText('CB SUPERMARCHE CASINO');
+
+    // Without sign, of every month
+    await search.fill('-950');
+    await expect(page.locator('.transaction-item')).toHaveCount(3);
+    await expect(page.locator('.search-total strong')).toHaveText(euros(-2850));
+
+    // A single digit: the amounts from 6.00 to 6.99
+    await search.fill('6');
+    await expect(page.locator('.transaction-item')).toHaveCount(1);
+    await expect(page.locator('.transaction-item')).toContainText('CB BOULANGERIE PAUL');
 });
 
 test('searches with the criteria of the advanced search, removable one by one', async ({ adminPage: page }) => {
@@ -149,7 +197,7 @@ test('filters the transactions without a category', async ({ adminPage: page }) 
     await expect(row(page, 'CB BOULANGERIE PAUL')).toBeVisible();
 
     // Once categorized, it leaves the filtered list
-    await pickCategory(row(page, 'CB BOULANGERIE PAUL'), 'Alimentation');
+    await pickCategory(row(page, 'CB BOULANGERIE PAUL'), 'Supermarché');
     await expect(page.locator('.transaction-item')).toHaveCount(0);
     await expect(page.locator('.transactions-hint')).toHaveText(tr('allCategorized'));
     await expect(toggle.locator('.toggle-label')).toHaveText(tr('uncategorizedCount', { count: 0 }));
@@ -174,26 +222,40 @@ test('checks and unchecks a transaction', async ({ adminPage: page, api }) => {
 
 test('categorizes a transaction and proposes a rule', async ({ adminPage: page }) => {
     const transaction = row(page, 'CB BOULANGERIE PAUL');
-    await pickCategory(transaction, 'Alimentation');
+    await pickCategory(transaction, 'Supermarché');
 
-    await expect(transaction.locator('.category-chip')).toHaveText('Alimentation');
+    await expect(transaction.locator('.category-chip')).toHaveText('Supermarché');
     const suggestion = page.locator('.rule-suggestion');
-    await expect(suggestion).toContainText(tr('ruleSuggestion', { label: 'CB BOULANGERIE PAUL', category: 'Alimentation' }));
+    await expect(suggestion).toContainText(tr('ruleSuggestion', { label: 'CB BOULANGERIE PAUL', category: 'Alimentation › Supermarché' }));
 
     // The rule modal opens on the rules tab, filled in
     await suggestion.getByRole('button', { name: tr('createRule') }).click();
     await expect(page.locator('.tabs .tab-button.active')).toHaveAccessibleName(tr('tabRules'));
-    await expect(page.locator('#rule-keyword')).toHaveValue('CB BOULANGERIE PAUL');
+    // One condition "label contains", focused to shorten it
+    const value = page.getByRole('dialog', { name: tr('addRuleTitle') }).getByLabel(tr('ruleConditionValue'));
+    await expect(value).toHaveValue('CB BOULANGERIE PAUL');
+    await expect(value).toBeFocused();
     await page.getByRole('button', { name: tr('save') }).click();
-    await expect(page.getByRole('button', { name: `${tr('editRule')} CB BOULANGERIE PAUL` })).toBeVisible();
+    await expect(page.getByRole('button', { name: tr('ruleEditOf', { rule: 'CB BOULANGERIE PAUL', category: 'Supermarché' }) })).toBeVisible();
 });
 
 test('a user categorizes without being offered a rule', async ({ userPage: page }) => {
     const transaction = row(page, 'CB BOULANGERIE PAUL');
-    await pickCategory(transaction, 'Alimentation');
+    await pickCategory(transaction, 'Supermarché');
 
-    await expect(transaction.locator('.category-chip')).toHaveText('Alimentation');
+    await expect(transaction.locator('.category-chip')).toHaveText('Supermarché');
     await expect(page.locator('.rule-suggestion')).toHaveCount(0);
+});
+
+test('a category with sub-categories is not offered for a transaction, its sub-categories are (#609)', async ({ userPage: page }) => {
+    const transaction = row(page, 'CB BOULANGERIE PAUL');
+    await transaction.locator('.category-picker-button').click();
+    const option = name => transaction.locator('.category-picker-option')
+        .filter({ has: page.locator('.category-picker-name', { hasText: new RegExp(`(^|›)\\s*${name}\\s*$`) }) });
+    await expect(option('Supermarché')).toHaveCount(1);
+    await expect(option('Logement')).toHaveCount(1);
+    await expect(option('Alimentation')).toHaveCount(0);
+    await expect(option('Épargne')).toHaveCount(0);
 });
 
 test('the category list of a row closes when the page scrolls, not on a late scroll event', async ({ userPage: page }) => {
@@ -219,6 +281,12 @@ test('changes the category and the checked state in the detail modal', async ({ 
     await expect(modal.locator('.transaction-detail-amount')).toHaveText(euros(-45));
     // Bank at the origin of the transaction
     await expect(modal.locator('.transaction-detail-bank')).toHaveText('BNP ···0001');
+    // The « checked » box at the top, on the right of the amount (#577)
+    const top = modal.locator('.transaction-detail-amount-row');
+    await expect(top.getByLabel(tr('transactionChecked'))).toBeVisible();
+    const amountBox = await top.locator('.transaction-detail-amount').boundingBox();
+    const checkedBox = await top.locator('.transaction-detail-checked').boundingBox();
+    expect(checkedBox.x).toBeGreaterThan(amountBox.x + amountBox.width);
     await pickCategory(modal, 'Supermarché');
     await modal.getByLabel(tr('transactionChecked')).check();
     await modal.getByRole('button', { name: tr('save') }).click();
@@ -335,17 +403,17 @@ test('changes the category of the selected transactions from one of them, and ch
     const restaurant = row(page, 'CB RESTAURANT LE PETIT ZINC');
     await expect(restaurant.locator('.transaction-category')).toHaveAttribute('title', tr('selectionCategoryHelp', { count: 2 }));
     await expect(restaurant.locator('.category-picker-name')).toContainText('Restaurant');
-    await pickCategory(restaurant, 'Alimentation');
+    await pickCategory(restaurant, 'Logement');
 
-    await expect(page.locator('.toast')).toHaveText(tr('selectionCategorized', { count: 2, name: 'Alimentation' }));
+    await expect(page.locator('.toast')).toHaveText(tr('selectionCategorized', { count: 2, name: 'Logement' }));
     // The selection stays, both show the new category
     await expect(bar.locator('.tag-selection-count')).toHaveText(tr('tagSelected', { count: 2 }));
     for (const label of ['CB BOULANGERIE PAUL', 'CB RESTAURANT LE PETIT ZINC']) {
-        await expect(row(page, label).locator('.category-picker-name')).toContainText('Alimentation');
+        await expect(row(page, label).locator('.category-picker-name')).toContainText('Logement');
     }
     await bar.getByRole('button', { name: tr('selectionClose') }).click();
     for (const label of ['CB BOULANGERIE PAUL', 'CB RESTAURANT LE PETIT ZINC']) {
-        await expect(row(page, label).locator('.category-chip')).toHaveText('Alimentation');
+        await expect(row(page, label).locator('.category-chip')).toHaveText('Logement');
     }
     // The others did not change
     await expect(row(page, 'CB SUPERMARCHE CASINO').locator('.category-chip')).toHaveText('Supermarché');
@@ -445,8 +513,10 @@ test('keeps the search of the similar transactions compact, down to 320 px', asy
         expect(box.x + box.width).toBeLessThanOrEqual(area.x + area.width);
         expect(await body.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
 
-        // Reached with the keyboard, its focus visible
+        // Reached with the keyboard, right after the « checked » box of the amount (#577), its focus visible
         await modal.getByRole('button', { name: tr('close') }).focus();
+        await page.keyboard.press('Tab');
+        await expect(modal.getByRole('checkbox', { name: tr('transactionChecked') })).toBeFocused();
         await page.keyboard.press('Tab');
         await expect(similar).toBeFocused();
         await expect(similar).toHaveCSS('outline-style', 'solid');
@@ -657,11 +727,51 @@ test('imports a statement file without any account to synchronize', async ({ adm
     await expect(page.getByRole('button', { name: tr('importButton') })).toBeVisible();
 });
 
+test('a transaction already imported on one account can be imported on another one (#563)', async ({ adminPage: page, api }) => {
+    const accounts = await (await api.get('/api/bank')).json();
+    const first = accounts.find(a => a.account_number === 'DEMO0000001');
+    const second = accounts.find(a => a.id !== first.id && a.account_number);
+    const date = new Date();
+    date.setDate(9);
+    const csv = 'Date;Libellé;Montant\n' + `${date.toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric' })};CB SERRURIER;-36,00\n`;
+    const modal = page.getByRole('dialog', { name: tr('importTitle') });
+    const select = modal.getByLabel(tr('importAccountLabel'));
+    const importOn = async account => {
+        await page.getByRole('button', { name: tr('importButton') }).click();
+        await modal.locator('input[type="file"]').setInputFiles({ name: 'releve.csv', mimeType: 'text/csv', buffer: Buffer.from(csv) });
+        await select.selectOption(String(account.id));
+    };
+
+    await importOn(first);
+    await modal.getByRole('button', { name: tr('importConfirm', { count: 1 }) }).click();
+    await expect(modal).toHaveCount(0);
+
+    // Same file, same account: already there
+    await importOn(first);
+    await expect(modal.locator('.import-count.status-known strong')).toHaveText('1');
+    await page.keyboard.press('Escape');
+    await expect(modal).toHaveCount(0);
+
+    // Same file, another account: the preview is asked for it, the row is no longer known
+    // (only a possible duplicate of the one of the first account): it can be checked
+    await importOn(second);
+    await expect(modal.locator('.import-count.status-known strong')).toHaveText('0');
+    const box = modal.locator('.import-row').filter({ hasText: 'CB SERRURIER' }).getByRole('checkbox');
+    await expect(box).toBeEnabled();
+    await box.check();
+    await modal.getByRole('button', { name: tr('importConfirm', { count: 1 }) }).click();
+    await expect(modal).toHaveCount(0);
+
+    const { month, year } = currentMonth();
+    const imported = (await (await api.get(`/api/transaction?month=${month}&year=${year}`)).json()).filter(t => t.label === 'CB SERRURIER');
+    expect(imported.map(t => t.account_number).sort()).toEqual([first.account_number, second.account_number].sort());
+});
+
 test('explains why a file cannot be imported', async ({ adminPage: page }) => {
     await page.getByRole('button', { name: tr('importButton') }).click();
     const modal = page.getByRole('dialog', { name: tr('importTitle') });
     await modal.locator('input[type="file"]').setInputFiles({ name: 'notes.csv', mimeType: 'text/csv', buffer: Buffer.from('a;b\n1;2\n') });
-    await expect(modal.getByRole('alert')).toContainText('Columns not found');
+    await expect(modal.getByRole('alert')).toContainText(tr('apiErrors.import_columns_missing'));
 });
 
 test('the category list shows first the categories of the direction of the transaction (#498)', async ({ adminPage: page }) => {
@@ -703,4 +813,19 @@ test('imports a statement on the account chosen (#485)', async ({ adminPage: pag
     const imported = (await (await api.get(`/api/transaction?month=${month}&year=${year}`)).json()).find(t => t.label === 'CB CORDONNERIE');
     expect(imported.bank_name).toBe('bnp');
     expect(imported.account_number).toBe('DEMO0000001');
+});
+
+test('the search bar shows its focus once, without an outline around the text (#672)', async ({ adminPage: page }) => {
+    const bar = page.locator('.transaction-search-main');
+    const input = bar.getByRole('searchbox', { name: tr('searchPlaceholder') });
+    await input.focus();
+    await page.keyboard.type('casino');
+
+    // The bar takes the accent color; the field inside keeps no outline of its own
+    const accent = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--primary-color').trim());
+    const rgb = await page.evaluate(hex => { const d = document.createElement('div'); d.style.color = hex; document.body.append(d); const c = getComputedStyle(d).color; d.remove(); return c; }, accent);
+    await expect(bar).toHaveCSS('border-top-color', rgb);
+    await expect(input).toHaveCSS('outline-style', 'none');
+    // The clear button of the portal (the native one of the browser is hidden by the CSS)
+    await expect(bar.getByRole('button', { name: tr('clearSearch') })).toBeVisible();
 });

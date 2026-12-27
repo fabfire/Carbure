@@ -12,6 +12,7 @@
 namespace Carbure\Lib;
 
 use Exception;
+use Throwable;
 use mysqli;
 use mysqli_result;
 use mysqli_stmt;
@@ -34,13 +35,16 @@ final class Db {
             return self::$CONN;
         }
 
-        // Otherwise we create a new connection
+        // Otherwise we create a new connection. mysqli throws on every failure (the default
+        // of PHP since 8.1, set here whatever the configuration): the checks of
+        // $conn->error below only remain for the types
+        mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
         $port = Config::has('db_port') ? (int)Config::get('db_port') : 3306;
         self::$CONN = new mysqli(Config::get('db_hostname'), Config::get('db_username'), Config::get('db_password'), Config::get('db_name'), $port);
 
         if (self::$CONN->connect_error) {
             Logger::error("Database connection failed: " . self::$CONN->connect_error);
-            throw new Exception("Database connection failed");
+            throw new DbException("Database connection failed");
         }
 
         return self::$CONN;
@@ -60,7 +64,7 @@ final class Db {
 
         if ($conn->error) {
             Logger::error("Database query failed: " . $conn->error);
-            throw new Exception("Database query failed: " . $conn->error);
+            throw new DbException("Database query failed: " . $conn->error);
         } else {
             Logger::debug("Database query succeeded: $sql");
         }
@@ -84,7 +88,7 @@ final class Db {
 
         if ($stmt === false) {
             Logger::error("Database prepare failed: " . $conn->error);
-            throw new Exception("Database prepare failed: " . $conn->error);
+            throw new DbException("Database prepare failed: " . $conn->error);
         }
 
         if (!empty($params)) {
@@ -96,7 +100,7 @@ final class Db {
 
         if ($stmt->error) {
             Logger::error("Database execute failed: " . $stmt->error);
-            throw new Exception("Database execute failed: " . $stmt->error);
+            throw new DbException("Database execute failed: " . $stmt->error);
         } else {
             Logger::debug("Database query succeeded: $sql");
         }
@@ -118,7 +122,7 @@ final class Db {
     {
         $result = $types === '' && $params === [] ? self::query($sql) : self::result(self::execute($sql, $types, ...$params));
         if (!$result instanceof mysqli_result) {
-            throw new Exception("Database query returned no rows: $sql");
+            throw new DbException("Database query returned no rows: $sql");
         }
         return $result;
     }
@@ -136,7 +140,7 @@ final class Db {
     {
         $result = $db->query($sql);
         if (!$result instanceof mysqli_result) {
-            throw new Exception("Database query returned no rows: $sql");
+            throw new DbException("Database query returned no rows: $sql");
         }
         return $result;
     }
@@ -153,7 +157,7 @@ final class Db {
     {
         $stmt = $db->prepare($sql);
         if ($stmt === false) {
-            throw new Exception("Database prepare failed: " . $db->error);
+            throw new DbException("Database prepare failed: " . $db->error);
         }
         return $stmt;
     }
@@ -170,7 +174,7 @@ final class Db {
         $result = $stmt->get_result();
         if ($result === false) {
             Logger::error("Database result failed: " . $stmt->error);
-            throw new Exception("Database result failed: " . $stmt->error);
+            throw new DbException("Database result failed: " . $stmt->error);
         }
         return $result;
     }
@@ -210,19 +214,42 @@ final class Db {
         $stmt = $conn->prepare($sql);
         if ($stmt === false) {
             Logger::error("Database prepare failed: " . $conn->error);
-            throw new Exception("Database prepare failed: " . $conn->error);
+            throw new DbException("Database prepare failed: " . $conn->error);
         }
 
         foreach ($rows as $row) {
             $stmt->bind_param($types, ...$row);
             if (!$stmt->execute()) {
                 Logger::error("Database execute failed: " . $stmt->error);
-                throw new Exception("Database execute failed: " . $stmt->error);
+                throw new DbException("Database execute failed: " . $stmt->error);
             }
         }
         $stmt->close();
         Logger::debug("Database query succeeded (" . count($rows) . " rows): $sql");
 
         return count($rows);
+    }
+
+    /**
+     * Run a function in a database transaction: committed when it returns, rolled back
+     * (and the error thrown again) when it throws.
+     *
+     * @template T
+     * @param callable(): T $work The function to run
+     * @return T What the function returns
+     * @throws Throwable What the function throws
+     */
+    public static function transaction(callable $work): mixed
+    {
+        $conn = self::getConnection();
+        $conn->begin_transaction();
+        try {
+            $result = $work();
+            $conn->commit();
+            return $result;
+        } catch (Throwable $e) {
+            $conn->rollback();
+            throw $e;
+        }
     }
 }

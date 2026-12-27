@@ -1,7 +1,7 @@
 // Profile page, in four sub-tabs: personal information and language, two-factor
 // authentication, notifications (channels, large expense threshold, budget watched and
-// its threshold), devices (mobile apps, web browsers and trusted web browsers)
-const { test, expect, tr } = require('../fixtures');
+// its threshold, balance alerts), devices (mobile apps, web browsers and trusted web browsers)
+const { test, expect, tr, sessionCookie } = require('../fixtures');
 const { startFakeSmtp } = require('../fake-smtp');
 
 /** Heading of each sub-tab of the profile page */
@@ -80,12 +80,62 @@ test('modifies the personal information', async ({ userPage: page }) => {
 test('changes the password', async ({ userPage: page, request }) => {
     await openProfile(page);
 
-    await page.getByLabel(tr('password')).fill('new-marie-password');
+    await page.getByLabel(tr('password'), { exact: true }).fill('new-marie-password');
+    await page.getByLabel(tr('currentPassword')).fill('marie-password');
     await page.getByRole('button', { name: tr('save') }).click();
     await expect(page.locator('.toast')).toHaveText(tr('profileUpdated'));
 
     const login = await request.post('/api/user/login', { data: { username: 'marie', password: 'new-marie-password' } });
     expect(login.ok()).toBeTruthy();
+});
+
+test('asks the current password to change the password or the email', async ({ userPage: page, request }) => {
+    await openProfile(page);
+
+    // Not asked for the other fields
+    await expect(page.getByLabel(tr('currentPassword'))).toHaveCount(0);
+
+    // A wrong current password: nothing is changed
+    await page.getByLabel(tr('password'), { exact: true }).fill('new-marie-password');
+    await page.getByLabel(tr('currentPassword')).fill('not-her-password');
+    await page.getByRole('button', { name: tr('save') }).click();
+    await expect(page.locator('.toast')).toHaveText(tr('apiErrors.current_password_invalid'));
+    expect((await request.post('/api/user/login', { data: { username: 'marie', password: 'new-marie-password' } })).status()).toBe(401);
+
+    // A new password of less than 8 characters is refused before any request
+    await page.getByLabel(tr('password'), { exact: true }).fill('short');
+    await page.getByRole('button', { name: tr('save') }).click();
+    await expect(page.locator('.toast')).toHaveText(tr('passwordTooShort'));
+
+    // A new email asks it too
+    await page.getByLabel(tr('password'), { exact: true }).fill('');
+    await page.getByLabel(tr('email'), { exact: true }).fill('marie.martin@example.com');
+    await page.getByLabel(tr('currentPassword')).fill('marie-password');
+    await page.getByRole('button', { name: tr('save') }).click();
+    await expect(page.locator('.toast')).toHaveText(tr('profileUpdated'));
+    await expect(page.getByLabel(tr('currentPassword'))).toHaveCount(0);
+});
+
+test('a new password closes the other sessions and keeps this one', async ({ userPage: page, request }) => {
+    // Another session of Marie (her phone), opened before the change
+    const phone = (await (await request.post('/api/user/login', { data: { username: 'marie', password: 'marie-password' } })).json()).token;
+    const before = await sessionCookie(page);
+    await openProfile(page);
+
+    await page.getByLabel(tr('password'), { exact: true }).fill('new-marie-password');
+    await page.getByLabel(tr('currentPassword')).fill('marie-password');
+    await page.getByRole('button', { name: tr('save') }).click();
+    await expect(page.locator('.toast')).toHaveText(tr('profileUpdated'));
+
+    // The tokens issued before the change are refused
+    for (const token of [phone, before]) {
+        expect((await request.get('/api/user/me', { headers: { Authorization: `Bearer ${token}` } })).status()).toBe(401);
+    }
+    // The portal goes on with the new session cookie set by the answer, also after a reload
+    expect(await sessionCookie(page)).not.toBe(before);
+    await page.reload();
+    await expect(page.locator('.user-menu-name')).toHaveText('marie');
+    await expect(page.locator('.transaction-item').first()).toBeVisible();
 });
 
 test('switches the portal to English', async ({ userPage: page }) => {
@@ -218,7 +268,7 @@ test('lists the web browsers of the logins, the current one marked, and removes 
 /**
  * Checkbox of a channel of a kind of notification
  * @param {import('@playwright/test').Page} page
- * @param {string} kind - sync, rule, expense, budget or insight
+ * @param {string} kind - sync, rule, expense, budget, insight or scam
  * @param {string} channel - push or email
  */
 function notification(page, kind, channel) {
@@ -230,7 +280,7 @@ test('chooses the channels of each notification', async ({ userPage: page, api }
     await openProfile(page, 'notificationsTitle');
 
     // Default: pushed, not emailed; no SMTP server, the email channel tells why
-    for (const kind of ['sync', 'rule', 'expense']) {
+    for (const kind of ['sync', 'rule', 'expense', 'scam']) {
         await expect(notification(page, kind, 'push')).toBeChecked();
         await expect(notification(page, kind, 'email')).not.toBeChecked();
         await expect(notification(page, kind, 'email')).toBeDisabled();
@@ -240,7 +290,7 @@ test('chooses the channels of each notification', async ({ userPage: page, api }
     // checkbox disabled and greyed, the reason readable under the table
     await expect(page.getByRole('columnheader', { name: tr('notificationsChannel_push') })).toBeVisible();
     await expect(page.locator('#notifications-push-unavailable')).toContainText(tr('notificationsPushUnavailable'));
-    for (const kind of ['sync', 'rule', 'expense', 'budget', 'insight']) {
+    for (const kind of ['sync', 'rule', 'expense', 'budget', 'insight', 'scam', 'balance']) {
         await expect(notification(page, kind, 'push')).toBeDisabled();
     }
     await expect(notification(page, 'sync', 'push')).toBeChecked();
@@ -369,6 +419,71 @@ test('alerts by email when the spending of a budget reaches the threshold', asyn
     }
 });
 
+test('alerts by email when the balance of an account goes below the amount of the user', async ({ userPage: page, api }) => {
+    const smtp = await startFakeSmtp();
+    try {
+        const response = await api.put('/api/system/config', { data: { values: { smtp_host: '127.0.0.1', smtp_port: String(smtp.port), smtp_from: 'carbure@example.com' } } });
+        expect(response.ok()).toBeTruthy();
+        await openProfile(page, 'notificationsTitle');
+
+        // Opt-in: off on every channel, no alert yet
+        await expect(notification(page, 'balance', 'push')).not.toBeChecked();
+        await expect(notification(page, 'balance', 'email')).not.toBeChecked();
+        const list = page.locator('.balance-alerts .budget-threshold-list');
+        await expect(list).toHaveCount(0);
+        await expect(page.locator('#balance-rows-help')).toHaveText(tr('balanceAlertsHelp'));
+
+        // Added below 0 on the first account, then moved to DEMO0000001 below 2 000 €
+        await page.getByRole('button', { name: tr('balanceAlertAdd') }).click();
+        await expect(page.locator('.toast')).toHaveText(tr('notificationsSaved'));
+        const account = page.locator('#balance-row-account-0');
+        await expect(account.locator('option')).toHaveText(['fail', 'DEMO0000001']);
+        await expect(page.locator('#balance-row-direction-0 option:checked')).toHaveText(tr('balanceAlertDirection_below'));
+        const amount = page.locator('#balance-row-threshold-0');
+        await expect(amount).toHaveValue('0');
+        await account.selectOption('DEMO0000001@bnp');
+        await expect(page.locator('.toast')).toHaveText(tr('notificationsSaved'));
+
+        // No amount: refused, not sent
+        await amount.fill('');
+        await amount.press('Enter');
+        await expect(page.locator('#balance-rows-error')).toHaveText(tr('balanceAlertThresholdInvalid'));
+        await expect(amount).toHaveAttribute('aria-invalid', 'true');
+        await amount.fill('2000');
+        await amount.press('Enter');
+        await expect(page.locator('#balance-rows-error')).toHaveCount(0);
+        await expect(page.locator('.toast')).toHaveText(tr('notificationsSaved'));
+        await notification(page, 'balance', 'email').check();
+        await expect(page.locator('.toast')).toHaveText(tr('notificationsSaved'));
+
+        // Saved on the server
+        await page.reload();
+        await openProfile(page, 'notificationsTitle');
+        await expect(page.locator('#balance-row-account-0 option:checked')).toHaveText('DEMO0000001');
+        await expect(page.locator('#balance-row-threshold-0')).toHaveValue('2000');
+        await expect(notification(page, 'balance', 'email')).toBeChecked();
+
+        // A synchronization reads a balance of 1 234,56 €: below 2 000 €
+        const synced = await api.get('/api/bank/sync?account=DEMO0000001%40bnp');
+        expect(synced.ok()).toBeTruthy();
+        await expect.poll(() => smtp.messages.length).toBe(1);
+        expect(smtp.messages[0].to).toEqual(['marie@example.com']);
+        expect(smtp.messages[0].data).toContain('Subject: [Carbure] Solde bas : DEMO0000001');
+
+        // Once per crossing: the next synchronization alerts nothing more
+        const again = await api.get('/api/bank/sync?account=DEMO0000001%40bnp');
+        expect(again.ok()).toBeTruthy();
+        expect(smtp.messages).toHaveLength(1);
+
+        // Removed
+        await page.getByRole('button', { name: tr('balanceAlertRemove', { account: 'DEMO0000001' }) }).click();
+        await expect(page.locator('.toast')).toHaveText(tr('notificationsSaved'));
+        await expect(list).toHaveCount(0);
+    } finally {
+        await smtp.close();
+    }
+});
+
 test('sets the large expense threshold under its label in the notifications', async ({ userPage: page, request }) => {
     await openProfile(page, 'notificationsTitle');
 
@@ -390,8 +505,7 @@ test('sets the large expense threshold under its label in the notifications', as
     await page.reload();
     await openProfile(page, 'notificationsTitle');
     await expect(page.getByLabel(tr('alertThreshold'))).toHaveValue('200');
-    const token = await page.evaluate(() => localStorage.getItem('authToken'));
-    const me = await request.get('/api/user/me', { headers: { Authorization: `Bearer ${token}` } });
+    const me = await page.request.get('/api/user/me');
     expect(Number((await me.json()).alert_threshold)).toBe(200);
 
     // Emptied: off again
@@ -401,4 +515,29 @@ test('sets the large expense threshold under its label in the notifications', as
     await page.reload();
     await openProfile(page, 'notificationsTitle');
     await expect(page.getByLabel(tr('alertThreshold'))).toHaveValue('');
+});
+
+test('signs out everywhere from the devices of the profile and stays signed in', async ({ userPage: page, request }) => {
+    const phone = (await (await request.post('/api/user/login', { data: { username: 'marie', password: 'marie-password' } })).json()).token;
+    const before = await sessionCookie(page);
+    await openProfile(page, 'myDevices');
+
+    const sessions = page.getByRole('group', { name: tr('sessionsTitle') });
+    await expect(sessions).toContainText(tr('sessionsHelp'));
+    await sessions.getByRole('button', { name: tr('signOutEverywhere') }).click();
+    // The consequences in a warning, cancel focused
+    const dialog = page.getByRole('dialog', { name: tr('signOutEverywhere') });
+    await expect(dialog.locator('#confirm-dialog-message')).toHaveText(tr('signOutEverywhereConfirm'));
+    await expect(dialog.locator('#confirm-dialog-warning')).toHaveText(tr('signOutEverywhereWarning'));
+    await expect(dialog.getByRole('button', { name: tr('cancel') })).toBeFocused();
+    await dialog.getByRole('button', { name: tr('signOutEverywhere') }).click();
+    await expect(page.locator('.toast')).toHaveText(tr('signOutEverywhereDone'));
+
+    // The other sessions are closed, this browser goes on with a new session cookie
+    expect(await sessionCookie(page)).not.toBe(before);
+    for (const token of [phone, before]) {
+        expect((await request.get('/api/user/me', { headers: { Authorization: `Bearer ${token}` } })).status()).toBe(401);
+    }
+    await page.reload();
+    await expect(page.locator('.user-menu-name')).toHaveText('marie');
 });

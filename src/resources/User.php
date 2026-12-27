@@ -18,6 +18,9 @@ use Carbure\Lib\Db;
 use Carbure\Lib\Jwt;
 use Carbure\Lib\Logger;
 use Carbure\Lib\Messages;
+use Carbure\Lib\PushRelay;
+use Carbure\Lib\Schema;
+use Carbure\Lib\SessionCookie;
 use Error;
 
 final class User {
@@ -33,10 +36,15 @@ final class User {
     private const THEMES = ['system', 'light', 'dark'];
 
     /**
-     * Whether the column users.theme exists (migration 2026-10-19_user_theme), checked
-     * once per request; null until checked
+     * Roles of a user: administrator, member (reads and writes the household data) and
+     * viewer (reads only: an accountant, a teenager)
      */
-    private static ?bool $themeColumn = null;
+    public const ROLES = ['admin', 'member', 'viewer'];
+
+    /**
+     * Shortest password accepted (characters), as at the installation
+     */
+    public const MIN_PASSWORD = 8;
 
     /**
      * Public columns of a user (never the password). Until the migration of the theme
@@ -48,7 +56,48 @@ final class User {
     private static function columns(): string
     {
         $theme = self::hasThemeColumn() ? "theme" : "'system' AS theme";
-        return "id, username, firstname, lastname, email, is_admin, language, $theme, alert_threshold";
+        // is_admin is no longer stored (#632): still returned, derived from the role, for the
+        // scripts and MCP clients that read it
+        $role = self::roleSql();
+        return "id, username, firstname, lastname, email, IF($role = 'admin', 1, 0) AS is_admin, $role AS role, language, $theme, alert_threshold";
+    }
+
+    /**
+     * SQL expression of the role of a user: the column role, or before its migration
+     * (2026-11-28_user_role) the former administrator flag, nobody being read-only. Until
+     * the flag is dropped (2026-12-18_user_drop_is_admin), it still makes an administrator:
+     * the installations before #634 wrote it alone (role left to member), and that
+     * administrator must keep the Administration menu and the banner that applies the
+     * migration.
+     *
+     * @return string admin, member or viewer, as an SQL expression on the table users
+     */
+    private static function roleSql(): string
+    {
+        if (!self::roleReady()) {
+            return "IF(is_admin = 1, 'admin', 'member')";
+        }
+        return self::hasAdminColumn() ? "IF(is_admin = 1, 'admin', role)" : "role";
+    }
+
+    /**
+     * Whether the former administrator flag users.is_admin still exists.
+     *
+     * @return bool True until the migration 2026-12-18_user_drop_is_admin is applied
+     */
+    private static function hasAdminColumn(): bool
+    {
+        return Schema::hasColumn('users', 'is_admin');
+    }
+
+    /**
+     * Whether the roles are stored (their migration applied): before it, nobody is read-only.
+     *
+     * @return bool True once the migration 2026-11-28_user_role is applied
+     */
+    public static function roleReady(): bool
+    {
+        return Schema::hasColumn('users', 'role');
     }
 
     /**
@@ -58,12 +107,7 @@ final class User {
      */
     private static function hasThemeColumn(): bool
     {
-        if (self::$themeColumn === null) {
-            $row = Db::queryOne("SELECT COUNT(*) AS found FROM information_schema.COLUMNS
-                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND COLUMN_NAME = 'theme'", "");
-            self::$themeColumn = (int)($row['found'] ?? 0) > 0;
-        }
-        return self::$themeColumn;
+        return Schema::hasColumn('users', 'theme');
     }
 
     /**
@@ -78,12 +122,17 @@ final class User {
      *                                          'platform' (ios or android, by default the one of the token), 'model',
      *                                          'os_version', 'app_version' (mobile apps only, see Device::register())
      * @param bool|int|string|null $mfa The client supports the second step of the login: true, "true", 1...
-     * @return array<string, mixed> The JWT token data (exp, sub, iat, token), or the challenge
-     *               of the second factor (mfa, mfa_token, exp; secret and otpauth to register it)
+     * @param bool|int|string|null $cookie The session is kept in a cookie that the scripts of the page cannot
+     *                                     read (web portal): true, "true", 1... The answer then has cookie: true
+     *                                     instead of the token
+     * @return array<string, mixed> The JWT token data (exp, sub, iat, token; cookie instead of the token for a
+     *               session in a cookie), or the challenge of the second factor (mfa, mfa_token, exp; secret
+     *               and otpauth to register it)
      * @throws Error If the credentials are invalid
      */
     #[ApiRoute('/user/login', method: 'POST', public: true, changes: [])]
-    public static function login(string $username, string $password, ?array $device = null, bool|int|string|null $mfa = null): array {
+    public static function login(string $username, string $password, ?array $device = null, bool|int|string|null $mfa = null,
+        bool|int|string|null $cookie = null): array {
 
         // check if the $username and the $password are valid in database
         $sql = "SELECT * FROM users where username=?";
@@ -103,7 +152,27 @@ final class User {
             return $challenge;
         }
 
-        return self::completeLogin($user, $device);
+        return self::completeLogin($user, $device, filter_var($cookie, FILTER_VALIDATE_BOOLEAN));
+    }
+
+    /**
+     * Sign out the browser: the session cookie of the portal is removed. Public: a session
+     * already expired or revoked is signed out too. The clients that keep their token
+     * (mobile apps, API clients) just forget it. With the cookie, the request must come
+     * from the portal itself, as every write (SessionCookie::originAllowed()).
+     *
+     * @return array{signed_out: bool} Always true
+     * @throws Error If the request with the cookie comes from another site (403)
+     */
+    #[ApiRoute('/user/logout', method: 'POST', public: true, changes: [])]
+    public static function logout(): array
+    {
+        if (SessionCookie::token() !== null && !SessionCookie::originAllowed()) {
+            Logger::warn("Sign-out refused: request from another site or origin");
+            throw new Error("Forbidden - Request from another site", 403);
+        }
+        SessionCookie::clear();
+        return ['signed_out' => true];
     }
 
     /**
@@ -132,9 +201,11 @@ final class User {
      * @param array<string, mixed>|null $device Associative array with 'name', 'token' and, optional,
      *                                        'platform' (ios or android, by default the one of the token), 'model',
      *                                        'os_version', 'app_version' (mobile apps only, see Device::register())
-     * @return array{exp: int, sub: int, iat: int, token: string} The JWT token data
+     * @param bool                      $cookie The session is kept in the cookie of the portal (SessionCookie)
+     * @return array<string, mixed> The JWT token data (exp, sub, iat, token; cookie instead of the token
+     *                              for a session in a cookie)
      */
-    public static function completeLogin(array $user, ?array $device): array
+    public static function completeLogin(array $user, ?array $device, bool $cookie = false): array
     {
         if (((int)$user['failed_logins'] > 0 || $user['locked_until'] !== null)) {
             Db::execute("UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = ?", "i", $user['id']);
@@ -148,12 +219,13 @@ final class User {
             Device::register((int)$user['id'], $device);
         }
 
-        $token = Jwt::createJwt($user['id']);
+        // Issued after the last revocation of the sessions, even within the same second
+        $token = Jwt::createJwt((int)$user['id'], isset($user['tokens_valid_after']) ? (int)$user['tokens_valid_after'] : null);
 
         // Shown to the administrators (Users tab)
         Db::execute("UPDATE users SET last_login = NOW() WHERE id = ?", "i", $user['id']);
 
-        return $token;
+        return Jwt::deliver($token, $cookie);
     }
 
     /**
@@ -271,8 +343,7 @@ final class User {
      */
     public static function isAdmin(): bool
     {
-        $user = Db::queryOne("SELECT is_admin FROM users WHERE id=?", "i", Jwt::getUserIdFromToken());
-        return $user !== null && (bool)$user['is_admin'];
+        return self::role() === 'admin';
     }
 
     /**
@@ -285,6 +356,41 @@ final class User {
     {
         if (!self::isAdmin()) {
             throw new ApiError("Forbidden - Administrator only", 403, 'admin_only');
+        }
+    }
+
+    /**
+     * Check if the authenticated user is a read-only member (role viewer): reads the
+     * household data, writes only what is their own (profile, second factor, devices...).
+     *
+     * @return bool True if the user is read-only
+     */
+    public static function isViewer(): bool
+    {
+        return self::role() === 'viewer';
+    }
+
+    /**
+     * Role of the authenticated user.
+     *
+     * @return string|null admin, member or viewer; null if the user does not exist anymore
+     */
+    private static function role(): ?string
+    {
+        $user = Db::queryOne("SELECT " . self::roleSql() . " AS role FROM users WHERE id=?", "i", Jwt::getUserIdFromToken());
+        return $user === null ? null : (string)$user['role'];
+    }
+
+    /**
+     * Require the authenticated user to be allowed to write household data.
+     *
+     * @return void
+     * @throws Error If the user is a read-only member (403)
+     */
+    public static function requireWriter(): void
+    {
+        if (self::isViewer()) {
+            throw new ApiError("Forbidden - Read-only account", 403, 'read_only');
         }
     }
 
@@ -340,13 +446,19 @@ final class User {
      * @param string      $email     The email
      * @param string|null $firstname The first name (optional)
      * @param string|null $lastname  The last name (optional)
-     * @param bool|int|string|null $is_admin Administrator profile (optional, user by default): true, "true", 1...
+     * @param bool|int|string|null $is_admin Deprecated, use role: administrator profile (optional, user
+     *                               by default): true, "true", 1...
+     * @param string|null $role      The role (optional): admin, member or viewer (read-only);
+     *                               wins over is_admin
      * @return array<string, mixed> The created user data with id
      * @throws Error If the username or email already exists or the caller is not an administrator
      */
     #[ApiRoute('/user', method: 'POST', admin: true, changes: [])]
-    public static function create(string $username, string $password, string $email, ?string $firstname = null, ?string $lastname = null, bool|int|string|null $is_admin = false): array
+    public static function create(string $username, string $password, string $email, ?string $firstname = null, ?string $lastname = null, bool|int|string|null $is_admin = false,
+        ?string $role = null): array
     {
+        $role = self::roleValue($role) ?? (filter_var($is_admin, FILTER_VALIDATE_BOOLEAN) ? 'admin' : 'member');
+
         // Check if username already exists
         $sql = "SELECT id FROM users WHERE username=?";
         $stmt = Db::execute($sql, "s", $username);
@@ -366,12 +478,17 @@ final class User {
         }
 
         // Hash the password
+        self::checkPasswordLength($password);
         $hashedPassword = self::hashPassword($password);
 
-        // Insert the new user
-        $isAdmin = filter_var($is_admin, FILTER_VALIDATE_BOOLEAN) ? 1 : 0;
-        $sql = "INSERT INTO users (username, password, email, firstname, lastname, is_admin) VALUES (?, ?, ?, ?, ?, ?)";
-        $stmt = Db::execute($sql, "sssssi", $username, $hashedPassword, $email, $firstname, $lastname, $isAdmin);
+        // Insert the new user, with its role in the same statement: never a member
+        // instead of the role chosen
+        $isAdmin = $role === 'admin' ? 1 : 0;
+        $roleFields = self::roleFields($role);
+        $row = ['username' => $username, 'password' => $hashedPassword, 'email' => $email, 'firstname' => $firstname,
+            'lastname' => $lastname, ...array_combine(array_column($roleFields, 0), array_column($roleFields, 2))];
+        $sql = "INSERT INTO users (" . implode(', ', array_keys($row)) . ") VALUES (" . implode(', ', array_fill(0, count($row), '?')) . ")";
+        $stmt = Db::execute($sql, "sssss" . implode('', array_column($roleFields, 1)), ...array_values($row));
 
         $userId = $stmt->insert_id;
 
@@ -381,7 +498,8 @@ final class User {
             'email' => $email,
             'firstname' => $firstname,
             'lastname' => $lastname,
-            'is_admin' => $isAdmin
+            'is_admin' => $isAdmin,
+            'role' => $role
         );
     }
 
@@ -390,7 +508,8 @@ final class User {
      *
      * @param int $id The user id to delete
      * @return bool True if deleted successfully
-     * @throws Error If the user is not found or the caller is not an administrator
+     * @throws Error If the user is not found, the caller is not an administrator or no
+     *               other administrator would remain (409)
      */
     #[ApiRoute('/user', method: 'DELETE', admin: true, changes: [])]
     public static function delete(int $id): bool
@@ -414,11 +533,68 @@ final class User {
             throw new ApiError("User owns bank transactions and cannot be deleted", 409, 'user_has_transactions');
         }
 
-        // Delete the user
-        $sql = "DELETE FROM users WHERE id=?";
-        Db::execute($sql, "i", $id);
+        // His devices, deleted with him
+        $devices = Device::pushTokens(Db::select("SELECT token FROM devices WHERE user_id = ?", "i", $id)->fetch_all(MYSQLI_ASSOC));
+
+        // Delete the user, unless the last administrator (two administrators deleting
+        // each other at the same time: the second one is refused)
+        Db::transaction(function () use ($id): void {
+            self::requireOtherAdmin($id);
+            Db::execute("DELETE FROM users WHERE id=?", "i", $id);
+        });
+
+        // The sessions of the deleted user are closed at once
+        Jwt::forget();
+        PushRelay::release($devices);
 
         return true;
+    }
+
+    /**
+     * Sign a user out everywhere: every session opened so far (portal, mobile apps) is
+     * refused from now on. The API tokens of the MCP server are not sessions: they are
+     * revoked one by one (DELETE /token).
+     *
+     * @param int|null $id The user (administrators only for another user); the caller by default
+     * @return array<string, mixed> revoked (false until the migration is applied) and, for the
+     *                              caller, session: a new token (exp, sub, iat, token) that
+     *                              keeps the current device signed in
+     * @throws Error If the user is not found or the caller is not allowed
+     */
+    #[ApiRoute('/user/sessions', method: 'DELETE', changes: [], self: true)]
+    public static function signOutEverywhere(?int $id = null): array
+    {
+        $caller = (int)Jwt::getUserIdFromToken();
+        $id ??= $caller;
+        if ($id !== $caller) {
+            self::requireAdmin();
+        }
+        self::findForUpdate($id);
+        if (!Jwt::revocationReady()) {
+            throw new ApiError("Apply the pending database migrations first: the sessions cannot be closed yet", 409, 'migration_pending');
+        }
+        return ['revoked' => true, ...self::closeSessions($id)];
+    }
+
+    /**
+     * Close every session of a user (password change, sign out everywhere). When users
+     * close their own, the device they are using gets a new token and stays signed in (in
+     * the session cookie for the portal).
+     *
+     * @param int $id The user
+     * @return array{session?: array<string, mixed>} The new session of the caller (exp, sub,
+     *               iat, token; cookie instead of the token for the portal), nothing for
+     *               another user
+     */
+    private static function closeSessions(int $id): array
+    {
+        $caller = (int)Jwt::getUserIdFromToken();
+        $after = Jwt::revokeSessions($id);
+        if ($after === null || $id !== $caller) {
+            return [];
+        }
+        Logger::info("Sessions closed, new session for the current device");
+        return ['session' => Jwt::deliver(Jwt::createJwt($id, $after), Jwt::viaCookie())];
     }
 
     /**
@@ -432,39 +608,45 @@ final class User {
      * @param string|null $language  The interface language (optional, fr|en|es|it|de|pt)
      * @param float|string|null $alertThreshold Push alert threshold for new expenses
      *                                    (optional, "" or 0 disables the alerts)
-     * @param bool|int|string|null $is_admin Administrator profile (optional, administrators only): true, "true", 1...
+     * @param bool|int|string|null $is_admin Deprecated, use role: administrator profile (optional,
+     *                               administrators only): true, "true", 1...
      * @param string|null $theme     The display theme of the portal (optional, system|light|dark)
-     * @return array<string, mixed> The updated user data
-     * @throws Error If the user is not found, email already exists or the caller is not allowed
+     * @param string|null $role      The role (optional, administrators only): admin, member or
+     *                               viewer (read-only); wins over is_admin
+     * @param string|null $current_password The current password of the caller: required to change
+     *                               their own password or email (not for another user, as administrator)
+     * @return array<string, mixed> The updated user data; after a change of their own password,
+     *                              session: a new token (exp, sub, iat, token), the previous
+     *                              ones being revoked
+     * @throws Error If the user is not found, email already exists, the caller is not allowed, the new
+     *               password is too short or the current password is missing or wrong
      */
-    #[ApiRoute('/user', method: 'PUT', changes: [])]
+    #[ApiRoute('/user', method: 'PUT', changes: [], self: true)]
     public static function update(int $id, ?string $email = null, ?string $firstname = null, ?string $lastname = null, ?string $password = null,
         ?string $language = null, float|int|string|null $alertThreshold = null, bool|int|string|null $is_admin = null,
-        ?string $theme = null): array
+        ?string $theme = null, ?string $role = null, ?string $current_password = null): array
     {
         // A user can only update his own profile, unless administrator
         if ($id !== (int)Jwt::getUserIdFromToken()) {
             self::requireAdmin();
         }
 
-        $is_admin = self::adminFlag($id, $is_admin);
         $currentUser = self::findForUpdate($id);
+        $role = self::roleChange($id, $currentUser, $role, $is_admin);
         self::checkEmailFree($id, $email, $currentUser['email']);
+        self::checkCredentialsChange($currentUser, $email, $password, $current_password);
 
         // Update only the provided fields
-        $fields = [...self::updateFields($email, $firstname, $lastname, $language, $is_admin, $alertThreshold, $password),
-            ...self::themeField($theme)];
-        if (!empty($fields)) {
-            $types = implode('', array_column($fields, 1)) . "i";
-            $params = [...array_column($fields, 2), $id];
+        $fields = [...self::updateFields($email, $firstname, $lastname, $language, $alertThreshold, $password),
+            ...self::themeField($theme), ...($role === null ? [] : self::roleFields($role))];
+        self::write($id, $fields, $role !== null && $role !== 'admin');
 
-            $sql = "UPDATE users SET " . implode(", ", array_map(fn($field) => "$field[0]=?", $fields)) . " WHERE id=?";
-            Db::execute($sql, $types, ...$params);
-        }
-
-        // A new password revokes the browsers trusted for the second factor
+        // A new password revokes the browsers trusted for the second factor and closes
+        // every session of the user, but the one that changes its own password
+        $session = [];
         if (in_array('password', array_column($fields, 0), true)) {
             Mfa::passwordChanged($id);
+            $session = self::closeSessions($id);
         }
 
         // Get updated user data
@@ -473,29 +655,182 @@ final class User {
             throw new ApiError("User not found", 404, 'user_not_found');
         }
 
-        return $updatedUser;
+        return [...$updatedUser, ...$session];
     }
 
     /**
-     * Administrator flag of an update: only an administrator changes it, and the last
-     * administrator keeps his role.
+     * Check a change of the credentials of an account (password, email): a new password
+     * has MIN_PASSWORD characters at least, and a user who changes his own password or
+     * email gives his current password (#637: an open session alone does not take the
+     * account). Not asked from an administrator who edits another user. A wrong current
+     * password counts as a failed login.
      *
-     * @param int                  $id       The user id to update
-     * @param bool|int|string|null $is_admin The flag sent (true, "true", 1...), null if not changed
-     * @return int|null 1 or 0, null if not changed
-     * @throws Error If the caller is not an administrator or no administrator would remain
+     * @param array<string, mixed> $user     The row of the user to update
+     * @param string|null          $email    The new email (null or the current one: unchanged)
+     * @param string|null          $password The new password (null or empty: unchanged)
+     * @param string|null          $current  The current password given by the caller
+     * @return void
+     * @throws Error If the new password is too short (400), the current password is
+     *               missing (400) or wrong (403), or the account gets locked (423)
      */
-    private static function adminFlag(int $id, bool|int|string|null $is_admin): ?int
+    private static function checkCredentialsChange(array $user, ?string $email, ?string $password, ?string $current): void
     {
-        if ($is_admin === null) {
-            return null;
+        $newPassword = $password !== null && $password !== '';
+        if ($newPassword) {
+            self::checkPasswordLength($password);
         }
-        self::requireAdmin();
-        $flag = filter_var($is_admin, FILTER_VALIDATE_BOOLEAN) ? 1 : 0;
-        if ($flag === 0 && !Db::queryOne("SELECT id FROM users WHERE is_admin = 1 AND id <> ? LIMIT 1", "i", $id)) {
+        $newEmail = $email !== null && $email !== '' && $email !== $user['email'];
+        if ((int)$user['id'] !== (int)Jwt::getUserIdFromToken() || (!$newPassword && !$newEmail)) {
+            return;
+        }
+        self::confirmCurrentPassword($user, $current);
+    }
+
+    /**
+     * Check the current password given by a user who changes his own credentials.
+     *
+     * @param array<string, mixed> $user    The row of the user
+     * @param string|null          $current The current password given
+     * @return void
+     * @throws Error If missing (400), wrong (403), or the account is or gets locked (423)
+     */
+    private static function confirmCurrentPassword(array $user, ?string $current): void
+    {
+        if ($current === null || $current === '') {
+            throw new ApiError("The current password is required to change the password or the email", 400, 'current_password_required');
+        }
+        self::checkNotLocked($user);
+        if (!self::verifyPassword($user, $current)) {
+            if (self::recordFailedLogin($user)) {
+                throw new ApiError("Account locked after too many failed logins: ask an administrator to unlock it", 423, 'account_locked');
+            }
+            throw new ApiError("The current password is wrong", 403, 'current_password_invalid');
+        }
+    }
+
+    /**
+     * Check the length of a new password.
+     *
+     * @param string $password The new password
+     * @return void
+     * @throws Error If shorter than MIN_PASSWORD characters (400)
+     */
+    private static function checkPasswordLength(string $password): void
+    {
+        if (mb_strlen($password) < self::MIN_PASSWORD) {
+            throw new ApiError("The password must contain at least " . self::MIN_PASSWORD . " characters", 400, 'password_too_short',
+                ['min' => self::MIN_PASSWORD]);
+        }
+    }
+
+    /**
+     * Write the fields of an update. A user who is no longer an administrator is checked,
+     * in the same transaction, not to be the last one.
+     *
+     * @param int                                         $id      The user id to update
+     * @param list<array{0: string, 1: string, 2: mixed}> $fields  [column, bind type, value]
+     * @param bool                                        $demoted The role becomes member or viewer
+     * @return void
+     * @throws Error If no administrator would remain (409)
+     */
+    private static function write(int $id, array $fields, bool $demoted): void
+    {
+        if ($fields === []) {
+            return;
+        }
+        $types = implode('', array_column($fields, 1)) . "i";
+        $params = [...array_column($fields, 2), $id];
+        $sql = "UPDATE users SET " . implode(", ", array_map(fn($field) => "$field[0]=?", $fields)) . " WHERE id=?";
+        Db::transaction(function () use ($id, $demoted, $sql, $types, $params): void {
+            if ($demoted) {
+                self::requireOtherAdmin($id);
+            }
+            Db::execute($sql, $types, ...$params);
+        });
+    }
+
+    /**
+     * Refuse a change that would leave no administrator but the given user (demoted or
+     * deleted). The rows of the administrators are locked until the end of the transaction
+     * of the change (SELECT ... FOR UPDATE): two administrators who demote or delete each
+     * other at the same time cannot both succeed, the second one waits and is refused.
+     * Called in a transaction.
+     *
+     * @param int $id The user demoted or deleted
+     * @return void
+     * @throws Error If no other administrator would remain (409)
+     */
+    private static function requireOtherAdmin(int $id): void
+    {
+        $admins = Db::select("SELECT id FROM users WHERE " . self::roleSql() . " = 'admin' FOR UPDATE")->fetch_all(MYSQLI_ASSOC);
+        if (array_diff(array_map('intval', array_column($admins, 'id')), [$id]) === []) {
             throw new ApiError("At least one administrator is required", 409, 'admin_required');
         }
-        return $flag;
+    }
+
+    /**
+     * Role sent by a client, checked.
+     *
+     * @param string|null $role The role sent, null or "" if none
+     * @return string|null admin, member or viewer; null if none was sent
+     * @throws Error If the role is unknown (400), or viewer before its migration (409)
+     */
+    private static function roleValue(?string $role): ?string
+    {
+        if ($role === null || $role === '') {
+            return null;
+        }
+        if (!in_array($role, self::ROLES, true)) {
+            throw new ApiError("Unsupported role: $role", 400, 'role_unsupported', ['role' => $role]);
+        }
+        if ($role === 'viewer' && !self::roleReady()) {
+            throw new ApiError("Apply the pending database migrations first: the read-only role cannot be saved yet", 409, 'migration_pending');
+        }
+        return $role;
+    }
+
+    /**
+     * Columns that store a role: role (once its migration 2026-11-28_user_role is applied)
+     * and the former administrator flag while it exists, kept equal to role = 'admin' since
+     * it still makes an administrator (roleSql()).
+     *
+     * @param string $role admin, member or viewer (checked by roleValue())
+     * @return list<array{0: string, 1: string, 2: int|string}> [column, bind type, value]
+     */
+    private static function roleFields(string $role): array
+    {
+        $fields = self::roleReady() ? [["role", "s", $role]] : [];
+        if (self::hasAdminColumn()) {
+            $fields[] = ["is_admin", "i", (int)($role === 'admin')];
+        }
+        return $fields;
+    }
+
+    /**
+     * New role of an update: only an administrator changes it (the last administrator keeps
+     * his role: write()). The older clients send is_admin only: false then keeps a read-only
+     * member as he is.
+     *
+     * @param int                  $id       The user id to update
+     * @param array<string, mixed> $current  The current row of the user
+     * @param string|null          $role     The role sent, null if not changed
+     * @param bool|int|string|null $is_admin The flag sent (true, "true", 1...), null if not changed
+     * @return string|null admin, member or viewer; null if not changed
+     * @throws Error If the caller is not an administrator
+     */
+    private static function roleChange(int $id, array $current, ?string $role, bool|int|string|null $is_admin): ?string
+    {
+        $role = self::roleValue($role);
+        if ($role === null && $is_admin !== null) {
+            $member = ($current['role'] ?? 'member') === 'viewer' ? 'viewer' : 'member';
+            $role = filter_var($is_admin, FILTER_VALIDATE_BOOLEAN) ? 'admin' : $member;
+        }
+        if ($role === null) {
+            return null;
+        }
+        // The last administrator keeps his role: checked when it is written (write())
+        self::requireAdmin();
+        return $role;
     }
 
     /**
@@ -542,14 +877,13 @@ final class User {
      * @param string|null            $firstname      The first name
      * @param string|null            $lastname       The last name
      * @param string|null            $language       The interface language (fr|en|es|it|de|pt)
-     * @param int|null               $is_admin       Administrator flag (1 or 0)
      * @param float|int|string|null  $alertThreshold Push alert threshold ("" or 0 disables)
      * @param string|null            $password       The new password (hashed here)
      * @return list<array{0: string, 1: string, 2: mixed}> [column, bind type, value]
      * @throws Error If the language or the alert threshold is invalid
      */
     private static function updateFields(?string $email, ?string $firstname, ?string $lastname, ?string $language,
-        ?int $is_admin, float|int|string|null $alertThreshold, ?string $password): array
+        float|int|string|null $alertThreshold, ?string $password): array
     {
         $fields = [];
         foreach (['email' => $email, 'firstname' => $firstname, 'lastname' => $lastname] as $column => $value) {
@@ -562,9 +896,6 @@ final class User {
                 throw new ApiError("Unsupported language: $language", 400, 'language_unsupported', ['language' => $language]);
             }
             $fields[] = ["language", "s", $language];
-        }
-        if ($is_admin !== null) {
-            $fields[] = ["is_admin", "i", $is_admin];
         }
         if ($alertThreshold !== null) {
             $fields[] = ["alert_threshold", "d", self::alertThresholdValue($alertThreshold)];
@@ -591,7 +922,7 @@ final class User {
             throw new ApiError("Unsupported theme: $theme", 400, 'theme_unsupported', ['theme' => $theme]);
         }
         if (!self::hasThemeColumn()) {
-            throw new Error("Apply the pending database migrations first: the theme cannot be saved yet", 409);
+            throw new ApiError("Apply the pending database migrations first: the theme cannot be saved yet", 409, 'migration_pending');
         }
         return [["theme", "s", $theme]];
     }

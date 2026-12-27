@@ -1,19 +1,201 @@
 /**
  * Rules Module
  *
- * Manages the automatic categorization rules: a keyword found in a transaction
- * label sets its category.
+ * Manages the automatic categorization rules (API /rule): a rule gives its category to
+ * the transactions that match all (or at least one) of its conditions on the label, the
+ * absolute amount and the direction. The rules are tried in their order: the first one
+ * that matches wins.
  *
  * @module rulesModule
  */
 
+/** Fields of a condition, with their operators (Carbure\Lib\RuleMatcher::FIELDS) */
+export const RULE_FIELDS = {
+    label: ['contains', 'starts_with', 'ends_with', 'equals', 'not_contains'],
+    amount: ['=', '<>', '<', '<=', '>', '>='],
+    direction: ['=']
+};
+
+/** Values of a condition on the direction */
+export const RULE_DIRECTIONS = ['debit', 'credit'];
+
+/** Most conditions in a rule (Carbure\Lib\RuleConditions::MAX_CONDITIONS) */
+export const MAX_RULE_CONDITIONS = 10;
+
+/** Delay before the preview of the transactions matched, after the last change (ms) */
+export const RULE_PREVIEW_DELAY = 400;
+
+/** Name of the translation of an amount operator (a key cannot hold "<") */
+const AMOUNT_OPERATOR_NAMES = { '=': 'eq', '<>': 'ne', '<': 'lt', '<=': 'le', '>': 'gt', '>=': 'ge' };
+
+/** Sign of an amount operator in the summary of a rule */
+const AMOUNT_OPERATOR_SIGNS = { '=': '=', '<>': '≠', '<': '<', '<=': '≤', '>': '>', '>=': '≥' };
+
 /**
- * Amount of a rule as shown in its field: 2 decimals, '' for any amount
- * @param {string|number|null|undefined} amount - The amount of the rule (null: any amount)
+ * Amount as shown in its field: 2 decimals, '' when there is none
+ * @param {string|number|null|undefined} amount - The amount (null: none)
  * @returns {string} "10.00" or ''
  */
 export function ruleAmountText(amount) {
     return amount === null || amount === undefined || amount === '' || Number.isNaN(Number(amount)) ? '' : Number(amount).toFixed(2);
+}
+
+/**
+ * A new condition of a field, with its first operator
+ * @param {string} [field] - label, amount or direction
+ * @returns {{field: string, operator: string, value: string}}
+ */
+export function emptyCondition(field = 'label') {
+    return { field, operator: RULE_FIELDS[field][0], value: field === 'direction' ? RULE_DIRECTIONS[0] : '' };
+}
+
+/**
+ * The keyword and the amount of a simple rule, shown compactly ("PAYPAL · 10,00 €"): one
+ * condition "label contains", at most one "amount =", every condition required
+ * (Carbure\Lib\RuleConditions::simple(), whatever its state)
+ * @param {Object} rule - {match, conditions}
+ * @returns {{keyword: string, amount: string|null}|null} null if the rule is not simple
+ */
+export function simpleRule(rule) {
+    const conditions = Array.isArray(rule?.conditions) ? rule.conditions : [];
+    if (conditions.length === 0 || conditions.length > 2 || (conditions.length === 2 && rule.match === 'any')) {
+        return null;
+    }
+    const keywords = conditions.filter(c => c.field === 'label' && c.operator === 'contains');
+    const amounts = conditions.filter(c => c.field === 'amount' && c.operator === '=');
+    if (keywords.length !== 1 || keywords.length + amounts.length !== conditions.length) {
+        return null;
+    }
+    return { keyword: String(keywords[0].value), amount: amounts.length ? String(amounts[0].value) : null };
+}
+
+/**
+ * Whether every condition has a value (the preview and the save need it)
+ * @param {Array<{field: string, value: string}>} conditions - The conditions
+ * @returns {boolean}
+ */
+export function conditionsComplete(conditions) {
+    return Array.isArray(conditions) && conditions.length > 0 && conditions.every(c => String(c.value ?? '').trim() !== '');
+}
+
+/**
+ * The conditions as sent to the API: values trimmed
+ * @param {Array<{field: string, operator: string, value: string}>} conditions - The conditions of the form
+ * @returns {Array<{field: string, operator: string, value: string}>}
+ */
+export function conditionsPayload(conditions) {
+    return conditions.map(c => ({ field: c.field, operator: c.operator, value: String(c.value ?? '').trim() }));
+}
+
+/**
+ * A list with one of its items moved to another place
+ * @param {Array} list - The items
+ * @param {number} from - Index of the item moved
+ * @param {number} to - Its new index (clamped to the list)
+ * @returns {Array} A new list (the same one when nothing moves)
+ */
+export function moveRule(list, from, to) {
+    const target = Math.max(0, Math.min(list.length - 1, to));
+    if (from < 0 || from >= list.length || from === target) {
+        return list;
+    }
+    const moved = list.slice();
+    const [item] = moved.splice(from, 1);
+    moved.splice(target, 0, item);
+    return moved;
+}
+
+/** Key of the view of the rules (by category or by priority) in localStorage */
+export const RULE_VIEW_KEY = 'rulesView';
+
+/** Views of the rules: grouped as the categories, or in their order of application */
+export const RULE_VIEWS = ['category', 'priority'];
+
+/** Types of category, in the order of the Categories tab */
+const CATEGORY_TYPES = ['DEBIT', 'CREDIT', 'HORS-BUDGET'];
+
+/**
+ * View of the rules kept in this browser: by category unless the priority one was chosen
+ * @returns {string} category or priority
+ */
+export function storedRuleView() {
+    try {
+        return globalThis.localStorage?.getItem(RULE_VIEW_KEY) === 'priority' ? 'priority' : 'category';
+    } catch {
+        return 'category';
+    }
+}
+
+/** Key of the folded categories of the rules tree in localStorage */
+export const RULE_FOLDED_KEY = 'rulesFolded';
+
+/**
+ * Categories folded in the rules tree, kept in this browser
+ * @returns {Array<number>} Their ids
+ */
+export function storedRuleFolded() {
+    try {
+        const ids = JSON.parse(globalThis.localStorage?.getItem(RULE_FOLDED_KEY) || '[]');
+        return Array.isArray(ids) ? ids.map(Number).filter(Number.isFinite) : [];
+    } catch {
+        return [];
+    }
+}
+
+/**
+ * The rules in the tree of the categories (#610, #656): by type (expenses, income,
+ * off-budget), each top-level category followed by its sub-categories, sorted by name; the
+ * rules of a category keep their order. With keepEmpty, every category is shown (but the
+ * default one), else only those with rules (a parent stays for its sub-categories).
+ * @param {Array<{rule: Object, index: number}>} entries - The rules shown, with their place
+ * @param {Array<Object>} categories - Categories of the household: {id, name, parent_category, type}
+ * @param {string} [locale] - Locale of the sort by name
+ * @param {boolean} [keepEmpty] - Show the categories without rule too
+ * @returns {Array<{type: string, count: number, nodes: Array<{category: Object, rules: Array, count: number, children: Array<{category: Object, rules: Array, count: number}>}>}>}
+ */
+export function ruleCategoryGroups(entries, categories, locale, keepEmpty = false) {
+    const byCategory = new Map();
+    for (const entry of entries) {
+        const id = Number(entry.rule.category);
+        byCategory.set(id, [...(byCategory.get(id) || []), entry]);
+    }
+    const known = categories.map(c => Number(c.id));
+    // A category the list does not know yet (loaded since): at the top level, as an expense
+    const orphans = [...byCategory.keys()].filter(id => !known.includes(id))
+        .map(id => ({ id, name: String(byCategory.get(id)[0].rule.category_name ?? ''), parent_category: 0, type: 'DEBIT' }));
+    const all = [...categories, ...orphans];
+    const byName = (a, b) => String(a.name).localeCompare(String(b.name), locale);
+    const rulesOf = category => byCategory.get(Number(category.id)) || [];
+    const shown = item => keepEmpty || item.count > 0;
+    const nodes = all
+        .filter(c => (Number(c.parent_category) === 0 || Number(c.id) === 0) && (Number(c.id) !== 0 || rulesOf(c).length))
+        .sort((a, b) => Number(a.id) === 0 ? -1 : Number(b.id) === 0 ? 1 : byName(a, b))
+        .map(category => {
+            const children = Number(category.id) === 0 ? [] : all
+                .filter(c => Number(c.parent_category) === Number(category.id) && Number(c.id) !== Number(category.id))
+                .sort(byName)
+                .map(child => ({ category: child, rules: rulesOf(child), count: rulesOf(child).length }))
+                .filter(shown);
+            const rules = rulesOf(category);
+            return { category, rules, children, count: rules.length + children.reduce((n, child) => n + child.count, 0) };
+        })
+        .filter(shown);
+    return CATEGORY_TYPES
+        .map(type => {
+            const typed = nodes.filter(node => (CATEGORY_TYPES.includes(node.category.type) ? node.category.type : 'DEBIT') === type);
+            return { type, count: typed.reduce((sum, node) => sum + node.count, 0), nodes: typed };
+        })
+        .filter(group => group.nodes.length);
+}
+
+/**
+ * Translation key of an operator, as offered in the editor
+ * @param {string} field - label, amount or direction
+ * @param {string} operator - The operator
+ * @returns {string}
+ */
+export function ruleOperatorKey(field, operator) {
+    return 'ruleOperator_' + (field === 'amount' ? AMOUNT_OPERATOR_NAMES[operator] : operator);
 }
 
 /**
@@ -29,17 +211,41 @@ export function createRulesModule(getApiService) {
                 ruleCategories: [],
                 loadingRules: false,
                 ruleFilter: '',
-                // Rule of the modal: {id (null for a new one), keyword, category, notify, amount ('' for any amount)}
-                newRule: { id: null, keyword: '', category: '', notify: false, amount: '' },
-                // Transactions matching the rule of the modal: {matching, categorized}
-                ruleCount: null,
+                // category: grouped as the categories; priority: in their order of application
+                ruleView: storedRuleView(),
+                // Categories folded in the tree of the rules (their ids)
+                ruleFolded: storedRuleFolded(),
+                // Rule of the modal: {id (null for a new one), conditions, match, category, notify, enabled}
+                ruleForm: { id: null, conditions: [emptyCondition()], match: 'all', category: '', notify: false, enabled: true },
+                // Transactions matching the conditions of the modal: {matching, categorized, samples}
+                rulePreview: null,
+                rulePreviewLoading: false,
+                // Number of the last preview asked: an older answer is ignored
+                rulePreviewSeq: 0,
+                rulePreviewTimer: null,
                 showRuleModal: false,
                 savingRule: false,
                 applyingRules: false,
+                // Rule being moved or switched on/off (its id)
+                movingRule: null,
+                togglingRule: null,
+                // Announced to the screen readers when a rule moves
+                ruleOrderAnnouncement: '',
                 // The rules leave the categorized transactions of the history alone
                 keepCategorized: false,
                 switchingKeepCategorized: false
             };
+        },
+
+        watch: {
+            ruleForm: {
+                deep: true,
+                handler() {
+                    if (this.showRuleModal) {
+                        this.scheduleRulePreview();
+                    }
+                }
+            }
         },
 
         computed: {
@@ -62,37 +268,196 @@ export function createRulesModule(getApiService) {
             },
 
             /**
-             * Rules matching the filter (keyword or category), grouped by category
-             * @returns {Array<{category: string, rules: Array}>}
+             * Ids of the categories that have sub-categories
+             * @returns {Set<number>}
              */
-            groupedRules() {
+            ruleParentIds() {
+                return new Set(this.ruleCategories
+                    .filter(c => Number(c.parent_category) !== 0 && Number(c.parent_category) !== Number(c.id))
+                    .map(c => Number(c.parent_category)));
+            },
+
+            /**
+             * The rules in their order, with their place, matching the filter (their
+             * summary or their category)
+             * @returns {Array<{rule: Object, index: number}>}
+             */
+            displayedRules() {
                 const filter = this.ruleFilter.trim().toUpperCase();
-                const groups = new Map();
-                for (const rule of this.rules) {
-                    if (filter && !rule.keyword.includes(filter) && !rule.category_name.toUpperCase().includes(filter)) {
-                        continue;
-                    }
-                    if (!groups.has(rule.category_name)) {
-                        groups.set(rule.category_name, []);
-                    }
-                    groups.get(rule.category_name).push(rule);
-                }
-                return [...groups]
-                    .map(([category, rules]) => ({ category, rules }))
-                    .sort((a, b) => a.category.localeCompare(b.category, this.intlLocale));
+                return this.rules
+                    .map((rule, index) => ({ rule, index }))
+                    .filter(({ rule }) => !filter || this.ruleLabel(rule).toUpperCase().includes(filter)
+                        || String(rule.category_name || '').toUpperCase().includes(filter));
+            },
+
+            /**
+             * The tree of the rules: every category, or only those of the rules found by the filter
+             * @returns {Array<{type: string, count: number, nodes: Array}>}
+             */
+            ruleGroups() {
+                return ruleCategoryGroups(this.displayedRules, this.ruleCategories, this.intlLocale, !this.ruleFilter.trim());
+            },
+
+            /**
+             * Whether one more condition can be added to the rule of the modal
+             * @returns {boolean}
+             */
+            ruleConditionsFull() {
+                return this.ruleForm.conditions.length >= MAX_RULE_CONDITIONS;
             }
         },
 
         methods: {
             /**
-             * Text of a rule for the screen readers: its keyword, then its amount if it has one
-             * @param {Object} rule - {keyword, amount}
-             * @returns {string} "PAYPAL" or "PAYPAL · 10,00 €"
+             * Shows the rules by category or by priority, kept in this browser
+             * @param {string} view - category or priority
+             */
+            setRuleView(view) {
+                this.ruleView = RULE_VIEWS.includes(view) ? view : 'category';
+                try {
+                    globalThis.localStorage?.setItem(RULE_VIEW_KEY, this.ruleView);
+                } catch {
+                    // Private mode: the choice lasts until the page is closed
+                }
+            },
+
+            /**
+             * Whether a category of the rules tree is unfolded: always while filtering
+             * @param {Object} category - The category
+             * @returns {boolean}
+             */
+            ruleUnfolded(category) {
+                return !!this.ruleFilter.trim() || !this.ruleFolded.includes(Number(category.id));
+            },
+
+            /**
+             * Folds or unfolds categories of the rules tree, kept in this browser
+             * @param {Array<number>} ids - The categories folded
+             */
+            setRuleFolded(ids) {
+                this.ruleFolded = [...new Set(ids.map(Number))];
+                try {
+                    globalThis.localStorage?.setItem(RULE_FOLDED_KEY, JSON.stringify(this.ruleFolded));
+                } catch {
+                    // Private mode: the choice lasts until the page is closed
+                }
+            },
+
+            /**
+             * Folds an unfolded category of the rules tree, unfolds a folded one
+             * @param {Object} category - The category
+             */
+            toggleRuleFold(category) {
+                const id = Number(category.id);
+                this.setRuleFolded(this.ruleFolded.includes(id) ? this.ruleFolded.filter(f => f !== id) : [...this.ruleFolded, id]);
+            },
+
+            /**
+             * Folds (or unfolds) every category of the rules tree
+             * @param {boolean} folded - true: fold them all
+             */
+            foldAllRules(folded) {
+                const ids = this.ruleGroups.flatMap(group => group.nodes.flatMap(node => [node.category, ...node.children.map(child => child.category)]))
+                    .map(category => Number(category.id));
+                this.setRuleFolded(folded ? ids : []);
+            },
+
+            /**
+             * Name of a rule of the tree for the screen readers: its summary, its category and its state
+             * @param {Object} rule - The rule
+             * @returns {string}
+             */
+            ruleChipName(rule) {
+                return [this.t('ruleEditOf', { rule: this.ruleLabel(rule), category: rule.category_name }),
+                    this.ruleEnabled(rule) ? '' : this.t('ruleStateDisabled'),
+                    this.ruleOnParent(rule) ? this.t('ruleOnParent') : ''].filter(Boolean).join(', ');
+            },
+
+            /**
+             * The rule gives a category that has sub-categories: its transactions go to none
+             * of them, it should give one of them (#608)
+             * @param {Object} rule - Rule
+             * @returns {boolean}
+             */
+            ruleOnParent(rule) {
+                return this.ruleParentIds.has(Number(rule.category));
+            },
+
+            /**
+             * Whether a rule is shown compactly, by its keyword (see simpleRule())
+             * @param {Object} rule - The rule
+             * @returns {boolean}
+             */
+            ruleIsSimple(rule) {
+                return simpleRule(rule) !== null;
+            },
+
+            /**
+             * Operators of a field of a condition
+             * @param {string} field - label, amount or direction
+             * @returns {string[]}
+             */
+            ruleOperators(field) {
+                return RULE_FIELDS[field] || [];
+            },
+
+            /**
+             * Translation key of an operator (see ruleOperatorKey())
+             * @param {string} field - label, amount or direction
+             * @param {string} operator - The operator
+             * @returns {string}
+             */
+            ruleOperatorKey(field, operator) {
+                return ruleOperatorKey(field, operator);
+            },
+
+            /**
+             * Text of an amount with its currency ("10,00 €")
+             * @param {string|number} amount - The amount
+             * @returns {string}
+             */
+            ruleMoney(amount) {
+                return `${this.formatAmount(Number(String(amount).replace(',', '.')))} ${this.currencySymbol}`;
+            },
+
+            /**
+             * Text of a condition ("label contains « AMAZON »", "amount > 50,00 €", "debit")
+             * @param {Object} condition - {field, operator, value}
+             * @returns {string}
+             */
+            ruleConditionText(condition) {
+                if (condition.field === 'direction') {
+                    return this.t('ruleDirection_' + condition.value);
+                }
+                if (condition.field === 'amount') {
+                    return this.t('ruleSummaryAmount', { operator: AMOUNT_OPERATOR_SIGNS[condition.operator] || condition.operator, amount: this.ruleMoney(condition.value) });
+                }
+                return this.t('ruleSummaryLabel', { operator: this.t(ruleOperatorKey('label', condition.operator)), value: condition.value });
+            },
+
+            /**
+             * Text of a rule: its keyword (and amount) for a simple rule, else its conditions
+             * joined by "and" / "or"
+             * @param {Object} rule - {match, conditions}
+             * @returns {string} "PAYPAL", "PAYPAL · 10,00 €" or "Label contains « AMAZON » and amount > 50,00 €"
              */
             ruleLabel(rule) {
-                return rule.amount === null || rule.amount === undefined
-                    ? rule.keyword
-                    : `${rule.keyword} · ${this.formatAmount(rule.amount)} ${this.currencySymbol}`;
+                const simple = simpleRule(rule);
+                if (simple) {
+                    return simple.amount === null ? simple.keyword : `${simple.keyword} · ${this.ruleMoney(simple.amount)}`;
+                }
+                const text = (rule.conditions || []).map(c => this.ruleConditionText(c))
+                    .join(` ${this.t(rule.match === 'any' ? 'ruleJoinAny' : 'ruleJoinAll')} `);
+                return text.charAt(0).toLocaleUpperCase(this.intlLocale) + text.slice(1);
+            },
+
+            /**
+             * Whether a rule is applied
+             * @param {Object} rule - {enabled}
+             * @returns {boolean}
+             */
+            ruleEnabled(rule) {
+                return rule.enabled === undefined || !!Number(rule.enabled);
             },
 
             /**
@@ -122,50 +487,148 @@ export function createRulesModule(getApiService) {
             },
 
             /**
-             * Opens the rule modal, optionally pre-filled
-             * @param {Object|null} rule - {keyword, category, notify, amount}
+             * Opens the rule modal: a saved rule, a keyword suggested from a transaction
+             * ({keyword, category}), or an empty rule
+             * @param {Object|null} rule - {id, conditions, match, category, notify, enabled} or {keyword, category}
              */
             openRuleModal(rule = null) {
-                this.newRule = {
+                const conditions = Array.isArray(rule?.conditions) && rule.conditions.length
+                    ? rule.conditions.map(c => ({ field: c.field, operator: c.operator, value: c.field === 'amount' ? ruleAmountText(c.value) : String(c.value) }))
+                    : [{ ...emptyCondition(), value: rule?.keyword || '' }];
+                this.ruleForm = {
                     id: rule?.id ? Number(rule.id) : null,
-                    keyword: rule?.keyword || '',
+                    conditions,
+                    match: rule?.match === 'any' ? 'any' : 'all',
                     category: rule?.category !== undefined && rule?.category !== '' ? Number(rule.category) : '',
                     notify: !!Number(rule?.notify || 0),
-                    amount: ruleAmountText(rule?.amount)
+                    enabled: rule ? this.ruleEnabled(rule) : true
                 };
-                this.ruleCount = null;
-                if (this.newRule.id) {
-                    getApiService().countRule(this.newRule.id).then(count => { this.ruleCount = count; }).catch(() => {});
-                }
+                this.rulePreview = null;
                 this.showRuleModal = true;
+                this.scheduleRulePreview(0);
                 // Let the user shorten the keyword (dates, card numbers...)
                 this.$nextTick(() => {
-                    const input = document.getElementById('rule-keyword');
+                    const input = document.getElementById('rule-condition-value-0');
                     if (input) {
                         input.focus();
-                        input.select();
+                        if (input.select) {
+                            input.select();
+                        }
                     }
                 });
             },
 
             /**
-             * Adds the rule of the form
+             * Closes the rule modal, its pending preview dropped
+             */
+            closeRuleModal() {
+                clearTimeout(this.rulePreviewTimer);
+                this.rulePreviewSeq++;
+                this.showRuleModal = false;
+            },
+
+            /**
+             * Adds a condition to the rule of the modal, its value field focused
+             */
+            addRuleCondition() {
+                if (this.ruleConditionsFull) {
+                    return;
+                }
+                this.ruleForm.conditions.push(emptyCondition());
+                const index = this.ruleForm.conditions.length - 1;
+                this.$nextTick(() => document.getElementById(`rule-condition-field-${index}`)?.focus());
+            },
+
+            /**
+             * Removes a condition of the rule of the modal (one is always kept); the focus
+             * goes to the condition now at its place, else to the button adding one
+             * @param {number} index - Index of the condition
+             */
+            removeRuleCondition(index) {
+                if (this.ruleForm.conditions.length <= 1) {
+                    return;
+                }
+                this.ruleForm.conditions.splice(index, 1);
+                const next = Math.min(index, this.ruleForm.conditions.length - 1);
+                this.$nextTick(() => document.getElementById(`rule-condition-field-${next}`)?.focus());
+            },
+
+            /**
+             * A condition changes of field: its first operator, its value emptied (debit for a direction)
+             * @param {Object} condition - The condition of the form
+             */
+            changeRuleConditionField(condition) {
+                const fresh = emptyCondition(condition.field);
+                condition.operator = fresh.operator;
+                condition.value = fresh.value;
+            },
+
+            /**
+             * Asks the preview of the rule of the modal once the user stops typing
+             * @param {number} [delay] - Delay in ms
+             */
+            scheduleRulePreview(delay = RULE_PREVIEW_DELAY) {
+                clearTimeout(this.rulePreviewTimer);
+                this.rulePreviewTimer = setTimeout(() => this.previewRule(), delay);
+            },
+
+            /**
+             * Transactions matched by the conditions of the modal, whatever the other rules
+             * (POST /rule/count): none while a condition has no value
              * @returns {Promise<void>}
              */
-            async addRule() {
-                if (!this.newRule.keyword.trim() || this.newRule.category === '') {
+            async previewRule() {
+                const seq = ++this.rulePreviewSeq;
+                if (!conditionsComplete(this.ruleForm.conditions)) {
+                    this.rulePreview = null;
+                    this.rulePreviewLoading = false;
+                    return;
+                }
+                this.rulePreviewLoading = true;
+                try {
+                    const preview = await getApiService().previewRule(conditionsPayload(this.ruleForm.conditions), this.ruleForm.match, this.ruleForm.category);
+                    if (seq === this.rulePreviewSeq) {
+                        this.rulePreview = preview;
+                    }
+                } catch (error) {
+                    // An invalid amount being typed: no count, the save tells why
+                    if (seq === this.rulePreviewSeq) {
+                        this.rulePreview = null;
+                    }
+                } finally {
+                    if (seq === this.rulePreviewSeq) {
+                        this.rulePreviewLoading = false;
+                    }
+                }
+            },
+
+            /**
+             * Saves the rule of the form (added after the others, or modified at its place)
+             * @returns {Promise<void>}
+             */
+            async saveRule() {
+                if (!conditionsComplete(this.ruleForm.conditions) || this.ruleForm.category === '') {
                     this.showToast(this.t('ruleRequired'));
                     return;
                 }
 
                 this.savingRule = true;
+                const rule = {
+                    category: Number(this.ruleForm.category),
+                    conditions: conditionsPayload(this.ruleForm.conditions),
+                    match: this.ruleForm.match,
+                    notify: !!this.ruleForm.notify,
+                    enabled: !!this.ruleForm.enabled
+                };
                 try {
                     // The rule applies at once to the history (its uncategorized transactions only if set so)
-                    const saved = this.newRule.id
-                        ? await getApiService().updateRule(this.newRule.id, this.newRule.keyword, this.newRule.category, this.newRule.notify, this.newRule.amount)
-                        : await getApiService().createRule(this.newRule.keyword, this.newRule.category, this.newRule.notify, this.newRule.amount);
-                    this.showRuleModal = false;
-                    this.showToast(this.t('ruleSavedApplied', { count: Number(saved && saved.applied) || 0 }));
+                    const saved = this.ruleForm.id
+                        ? await getApiService().updateRule(this.ruleForm.id, rule)
+                        : await getApiService().createRule(rule);
+                    this.closeRuleModal();
+                    this.showToast(rule.enabled
+                        ? this.t('ruleSavedApplied', { count: Number(saved && saved.applied) || 0 })
+                        : this.t('ruleSavedDisabled'));
                     this.rules = await getApiService().fetchRules();
                 } catch (error) {
                     this.showToast(this.apiErrorText(error));
@@ -175,22 +638,91 @@ export function createRulesModule(getApiService) {
             },
 
             /**
-             * Deletes a rule after confirmation
-             * @param {Object} rule - Rule to delete
+             * Deletes the rule of the modal after confirmation
              * @returns {Promise<void>}
              */
-            async removeRule(rule) {
-                if (!confirm(this.t('confirmDeleteRule', { keyword: rule.keyword }))) {
+            async removeRule() {
+                const id = this.ruleForm.id;
+                const rule = this.rules.find(r => Number(r.id) === Number(id)) || { conditions: this.ruleForm.conditions, match: this.ruleForm.match };
+                if (!confirm(this.t('confirmDeleteRule', { rule: this.ruleLabel(rule) }))) {
                     return;
                 }
 
                 try {
-                    await getApiService().deleteRule(rule.id);
-                    this.rules = this.rules.filter(r => Number(r.id) !== Number(rule.id));
-                    this.showRuleModal = false;
+                    await getApiService().deleteRule(id);
+                    this.rules = this.rules.filter(r => Number(r.id) !== Number(id));
+                    this.closeRuleModal();
                     this.showToast(this.t('ruleDeleted'));
                 } catch (error) {
                     this.showToast(this.apiErrorText(error));
+                }
+            },
+
+            /**
+             * Switches a rule on or off from the list: a rule switched on applies at once
+             * to the history; switched off, the transactions keep their category
+             * @param {Object} rule - The rule
+             * @param {Event} [event] - Change of the switch: shown again as saved when refused
+             * @returns {Promise<void>}
+             */
+            async toggleRuleEnabled(rule, event) {
+                // Not disabled while saved: a disabled switch would lose the focus of the keyboard
+                if (this.togglingRule !== null) {
+                    if (event && event.target) {
+                        event.target.checked = this.ruleEnabled(rule);
+                    }
+                    return;
+                }
+                const enabled = !this.ruleEnabled(rule);
+                this.togglingRule = rule.id;
+                try {
+                    const saved = await getApiService().updateRule(Number(rule.id), {
+                        category: Number(rule.category), conditions: conditionsPayload(rule.conditions), match: rule.match, notify: !!Number(rule.notify), enabled
+                    });
+                    rule.enabled = enabled ? 1 : 0;
+                    this.showToast(enabled
+                        ? this.t('ruleEnabledApplied', { count: Number(saved && saved.applied) || 0 })
+                        : this.t('ruleDisabledToast'));
+                } catch (error) {
+                    this.showToast(this.apiErrorText(error));
+                } finally {
+                    this.togglingRule = null;
+                    // Vue does not patch a value that did not change (#342)
+                    if (event && event.target) {
+                        event.target.checked = this.ruleEnabled(rule);
+                    }
+                }
+            },
+
+            /**
+             * Moves a rule up or down by one place, saved for the household (PUT /rule/order);
+             * the focus stays on the button (or on the other one at an end of the list)
+             * and its new place is announced
+             * @param {Object} rule - The rule moved
+             * @param {number} step - -1 (up) or 1 (down)
+             * @returns {Promise<void>}
+             */
+            async moveRuleBy(rule, step) {
+                const from = this.rules.findIndex(r => Number(r.id) === Number(rule.id));
+                const moved = moveRule(this.rules, from, from + step);
+                if (moved === this.rules || this.movingRule !== null) {
+                    return;
+                }
+                const before = this.rules;
+                this.rules = moved;
+                this.movingRule = rule.id;
+                const position = from + step;
+                // At the top (or the bottom), the button just used is disabled: the other one takes the focus
+                const focused = step < 0 ? (position > 0 ? 'up' : 'down') : (position < moved.length - 1 ? 'down' : 'up');
+                this.$nextTick(() => document.getElementById(`rule-move-${focused}-${rule.id}`)?.focus());
+                try {
+                    this.rules = await getApiService().setRuleOrder(moved.map(r => Number(r.id)));
+                    this.ruleOrderAnnouncement = this.t('ruleMoved', { rule: this.ruleLabel(rule), position: position + 1, count: moved.length });
+                } catch (error) {
+                    this.rules = before;
+                    this.showToast(this.apiErrorText(error));
+                } finally {
+                    this.movingRule = null;
                 }
             },
 

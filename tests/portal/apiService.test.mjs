@@ -6,17 +6,19 @@ import { createApiService } from '../../portal/services/apiService.js';
 
 const BASE = 'https://carbure.example.com/api';
 
-test('sends the token and decodes the JSON', async () => {
+test('sends the session cookie, never a token, and decodes the JSON', async () => {
     const calls = mockFetch(() => json([{ id: 1 }]));
-    const api = createApiService(BASE, 'jwt-token');
+    const api = createApiService(BASE, true);
 
     assert.deepEqual(await api.fetchCategories(), [{ id: 1 }]);
     assert.equal(calls[0].url, `${BASE}/category`);
-    assert.equal(calls[0].options.headers.Authorization, 'Bearer jwt-token');
+    // The session is the HttpOnly cookie of the browser: no Authorization header
+    assert.equal(calls[0].options.credentials, 'same-origin');
+    assert.equal(calls[0].options.headers.Authorization, undefined);
     assert.equal(calls[0].options.headers['Content-Type'], 'application/json');
 });
 
-test('without token, no Authorization header', async () => {
+test('without session, no Authorization header either', async () => {
     const calls = mockFetch(() => json({}));
     await createApiService(BASE).fetchMe();
     assert.equal(calls[0].options.headers.Authorization, undefined);
@@ -32,7 +34,7 @@ test('the error message of the API is the one of the exception', async () => {
 
 test('the stable code and the values of an API error are kept on the exception, to be translated', async () => {
     mockFetch(() => json({ error: 'This keyword already exists', code: 409, uid: 'abc', error_code: 'keyword_exists' }, 409));
-    await assert.rejects(createApiService(BASE, 't').createRule('LOYER', 1),
+    await assert.rejects(createApiService(BASE, 't').createCategory({ name: 'LOYER' }),
         { message: 'This keyword already exists', status: 409, code: 'keyword_exists', params: {} });
 
     mockFetch(() => json({ error: 'Invalid query: Unknown column', code: 400, uid: 'abc', error_code: 'insight_query_failed', params: { cause: 'Unknown column' } }, 400));
@@ -41,7 +43,7 @@ test('the stable code and the values of an API error are kept on the exception, 
 
     // An older server: the message only, no code
     mockFetch(() => json({ error: 'This keyword already exists', code: 409, uid: 'abc' }, 409));
-    const error = await createApiService(BASE, 't').createRule('LOYER', 1).catch(e => e);
+    const error = await createApiService(BASE, 't').createCategory({ name: 'LOYER' }).catch(e => e);
     assert.equal(error.message, 'This keyword already exists');
     assert.equal(error.code, undefined);
 });
@@ -170,10 +172,19 @@ test('updateUser only sends the fields given', async () => {
     assert.equal(calls[0].options.method, 'PUT');
     assert.deepEqual(JSON.parse(calls[0].options.body), { email: 'm@example.com', firstname: 'Marie', lastname: 'Martin' });
 
-    await api.updateUser(2, 'm@example.com', 'Marie', 'Martin', 'secret-1', 'en', 150, 1);
+    await api.updateUser(2, 'm@example.com', 'Marie', 'Martin', 'secret-1', 'en', 150, undefined, 'admin');
     assert.deepEqual(JSON.parse(calls[1].options.body), {
-        email: 'm@example.com', firstname: 'Marie', lastname: 'Martin', is_admin: true, language: 'en', alertThreshold: '150', password: 'secret-1',
+        email: 'm@example.com', firstname: 'Marie', lastname: 'Martin', role: 'admin', language: 'en', alertThreshold: '150', password: 'secret-1',
     });
+});
+
+test('logout asks the API to remove the session cookie', async () => {
+    const calls = mockFetch(() => json({ signed_out: true }));
+
+    await createApiService(BASE, true).logout();
+    assert.equal(calls[0].url, `${BASE}/user/logout`);
+    assert.equal(calls[0].options.method, 'POST');
+    assert.equal(calls[0].options.credentials, 'same-origin');
 });
 
 test('syncBanks reads the progress events of one account', async () => {
@@ -301,16 +312,32 @@ test('rule settings: read with GET, keep_categorized changed with PUT /category/
     assert.deepEqual(JSON.parse(calls[1].options.body), { keep_categorized: true });
 });
 
-test('rules: the optional amount sent with the rule, empty for any amount', async () => {
-    const calls = mockFetch(() => json({ id: 1 }));
+test('rules: read, created, modified, previewed, ordered, deleted and applied with /rule', async () => {
+    const calls = mockFetch(() => json([]));
     const api = createApiService(BASE, 't');
-    await api.createRule('PAYPAL', '3', false, ' 10,50 ');
-    assert.deepEqual(JSON.parse(calls[0].options.body), { keyword: 'PAYPAL', category: 3, notify: false, amount: '10,50' });
-    await api.createRule('PAYPAL', 1);
-    assert.deepEqual(JSON.parse(calls[1].options.body), { keyword: 'PAYPAL', category: 1, notify: false, amount: '' });
-    await api.updateRule(1, 'PAYPAL', 3, true, null);
+    const conditions = [{ field: 'label', operator: 'contains', value: 'PAYPAL' }, { field: 'amount', operator: '=', value: '10,50' }];
+
+    assert.deepEqual(await api.fetchRules(), []);
+    assert.equal(calls[0].url, `${BASE}/rule`);
+    await api.createRule({ category: '3', conditions });
+    assert.equal(calls[1].options.method, 'POST');
+    assert.deepEqual(JSON.parse(calls[1].options.body), { category: 3, conditions, match: 'all', notify: false, enabled: true });
+    await api.updateRule('4', { category: 3, conditions, match: 'any', notify: 1, enabled: false });
     assert.equal(calls[2].options.method, 'PUT');
-    assert.deepEqual(JSON.parse(calls[2].options.body), { id: 1, keyword: 'PAYPAL', category: 3, notify: true, amount: '' });
+    assert.deepEqual(JSON.parse(calls[2].options.body), { id: 4, category: 3, conditions, match: 'any', notify: true, enabled: false });
+    await api.previewRule(conditions, 'any', '');
+    assert.equal(calls[3].url, `${BASE}/rule/count`);
+    assert.deepEqual(JSON.parse(calls[3].options.body), { conditions, match: 'any' });
+    await api.previewRule(conditions, 'all', 2);
+    assert.deepEqual(JSON.parse(calls[4].options.body), { conditions, match: 'all', category: 2 });
+    assert.deepEqual(await api.setRuleOrder([2, 1]), []);
+    assert.equal(calls[5].url, `${BASE}/rule/order`);
+    assert.deepEqual(JSON.parse(calls[5].options.body), { ids: [2, 1] });
+    await api.deleteRule(7);
+    assert.equal(calls[6].url, `${BASE}/rule?id=7`);
+    assert.equal(calls[6].options.method, 'DELETE');
+    await api.applyRules();
+    assert.equal(calls[7].url, `${BASE}/rule/apply`);
 });
 
 test('fetchCategoryTransactions asks only the transactions of the category itself with own (#492)', async () => {
@@ -322,6 +349,16 @@ test('fetchCategoryTransactions asks only the transactions of the category itsel
     assert.equal(calls[1].url, `${BASE}/transaction?month=11&year=2026&category=1&own=1`);
 });
 
+test('previewImport sends the account only when one is chosen (#563)', async () => {
+    const calls = mockFetch(() => json({ rows: [] }));
+    const api = createApiService(BASE, 't');
+    await api.previewImport('eA==', 'releve.csv');
+    await api.previewImport('eA==', 'releve.csv', 3);
+    assert.equal(calls[0].url, `${BASE}/transaction/import/preview`);
+    assert.deepEqual(JSON.parse(calls[0].options.body), { file: 'eA==', filename: 'releve.csv' });
+    assert.deepEqual(JSON.parse(calls[1].options.body), { file: 'eA==', filename: 'releve.csv', account: 3 });
+});
+
 test('importTransactions sends the account only when one is chosen (#485)', async () => {
     const calls = mockFetch(() => json({ imported: 0 }));
     const api = createApiService(BASE, 't');
@@ -329,4 +366,14 @@ test('importTransactions sends the account only when one is chosen (#485)', asyn
     await api.importTransactions('eA==', 'releve.csv', [0], 3);
     assert.deepEqual(JSON.parse(calls[0].options.body), { file: 'eA==', filename: 'releve.csv', selected: [0] });
     assert.deepEqual(JSON.parse(calls[1].options.body), { file: 'eA==', filename: 'releve.csv', selected: [0], account: 3 });
+});
+
+test('fetchAllDevices and deleteAnyDevice call the routes of the administrators (#576)', async () => {
+    const calls = mockFetch(() => json([{ kind: 'mobile', id: 1 }]));
+    const api = createApiService(BASE, 't');
+    assert.deepEqual(await api.fetchAllDevices(), [{ kind: 'mobile', id: 1 }]);
+    await api.deleteAnyDevice('browser', 7);
+    assert.equal(calls[0].url, `${BASE}/device/all`);
+    assert.equal(calls[1].url, `${BASE}/device/all?id=7&kind=browser`);
+    assert.equal(calls[1].options.method, 'DELETE');
 });

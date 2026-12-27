@@ -18,6 +18,9 @@ use Carbure\Lib\Db;
 use Carbure\Lib\Jwt;
 use Carbure\Lib\Logger;
 use Carbure\Lib\Messages;
+use Carbure\Lib\RuleMatcher;
+use Carbure\Lib\ScamPrint;
+use Carbure\Lib\Schema;
 use Carbure\Lib\Webservice;
 use Carbure\Lib\Woob;
 use Carbure\Lib\WoobRepository;
@@ -52,24 +55,43 @@ final class Bank {
     ];
 
     /**
+     * Whether the accounts keep their balance and its currency. The fork had the balance
+     * before 2026-12-18_bank_account_balance, which it records without running it: the currency
+     * comes from 2026-12-19_bank_account_balance_currency, so it is the column checked.
+     * Read once per request.
+     *
+     * @return bool
+     */
+    public static function balanceReady(): bool
+    {
+        return Schema::hasColumn('bank_account', 'balance_currency');
+    }
+
+    /**
      * Get the bank accounts of the household (every user sees all of them).
      * Each bank account is returned with bankId = account_number@bank_name
      * @return list<array<string, mixed>> List of bank accounts with bankId and details
      *               (label: name given to the account, null if none; manual: an account whose
      *               transactions are entered by hand; owner: who the account belongs to, null
-     *               if not set; balance: given by the bank at the last synchronization, at
-     *               balance_at, null if unknown; the sum of its transactions for a manual account;
-     *               in_balances: shown in the Balances tab; deposit: a checking account)
+     *               if not set; balance, currency and balance_at: the balance read at the last
+     *               synchronization that gave one, null if none or before the migration
+     *               2026-12-19_bank_account_balance_currency; the balance of a manual account
+     *               is the sum of its transactions, in the currency of the instance (null);
+     *               in_balances: shown in the balances; deposit: a checking account)
      */
     #[ApiRoute('/bank', method: 'GET')]
     public static function get(): array
     {
+        $columns = self::balanceReady()
+            ? ["MAX(a.balance)", "MAX(a.balance_currency)", "MAX(a.balance_at)"]
+            : ["NULL", "NULL", "NULL"];
         // The balance of a manual account: the sum of its transactions (the parts of a split
         // transaction included: their sum is the amount of the bank)
         $sql = "SELECT MIN(a.id) AS id, a.account_number, a.bank_name, MAX(a.label) AS label, MAX(a.owner) AS owner,
                        IF(a.bank_name = ?, (SELECT COALESCE(SUM(t.amount), 0) FROM bank_transaction t
-                           WHERE t.account_number = a.account_number AND t.bank_name = a.bank_name), MAX(a.balance)) AS balance,
-                       MAX(a.balance_at) AS balance_at, MIN(a.in_balances) AS in_balances, MAX(a.account_type) AS account_type
+                           WHERE t.account_number = a.account_number AND t.bank_name = a.bank_name), $columns[0]) AS balance,
+                       $columns[1] AS currency, $columns[2] AS balance_at,
+                       MIN(a.in_balances) AS in_balances, MAX(a.account_type) AS account_type
                 FROM bank_account a GROUP BY a.account_number, a.bank_name ORDER BY a.bank_name, a.account_number";
         $stmt = Db::execute($sql, "s", self::MANUAL);
         $result = Db::result($stmt);
@@ -86,6 +108,7 @@ final class Bank {
                     'manual' => $row['bank_name'] === self::MANUAL,
                     'owner' => $row['owner'],
                     'balance' => $row['balance'] === null ? null : (float)$row['balance'],
+                    'currency' => $row['currency'],
                     'balance_at' => $row['balance_at'],
                     'in_balances' => (bool)$row['in_balances'],
                     'deposit' => (int)$row['account_type'] === self::CHECKING
@@ -269,9 +292,53 @@ final class Bank {
             throw new ApiError("This account is already followed", 409, 'account_already_followed');
         }
 
-        Db::execute("UPDATE bank_account SET account_number = ?, bank_name = ?, label = ?, owner = ?, in_balances = ? WHERE id = ?", "ssssii", $account_number, $bank_name, $label, $owner, $shown, $id);
+        $db = Db::getConnection();
+        $db->begin_transaction();
+        try {
+            Db::execute("UPDATE bank_account SET account_number = ?, bank_name = ?, label = ?, owner = ?, in_balances = ? WHERE id = ?",
+                "ssssii", $account_number, $bank_name, $label, $owner, $shown, $id);
+            self::moveTransactions((string)$account['account_number'], (string)$account['bank_name'], $account_number, $bank_name);
+            $db->commit();
+        } catch (Throwable $e) {
+            $db->rollback();
+            throw $e;
+        }
 
         return ['id' => $id, 'bankId' => "$account_number@$bank_name", 'account_number' => $account_number, 'bank_name' => $bank_name, 'label' => $label, 'user_id' => $userId, 'owner' => $owner, 'in_balances' => (bool)$shown];
+    }
+
+    /**
+     * The transactions of an account follow it when its number or its bank changes (#565):
+     * left with the old number, which no account has any more, they would be the same
+     * transaction as one of any other account (Transaction::sameAccount()) and hide it
+     * at the next synchronization or import. Those already saved under the new number
+     * (same UUID) are left as they are; so are the transactions of the old number when
+     * another account of the household still has it. The deleted transactions follow too.
+     *
+     * @param string $oldNumber The previous number of the account
+     * @param string $oldBank   The previous bank of the account
+     * @param string $newNumber The new number
+     * @param string $newBank   The new bank
+     * @return void
+     */
+    private static function moveTransactions(string $oldNumber, string $oldBank, string $newNumber, string $newBank): void
+    {
+        if (($oldNumber === $newNumber && $oldBank === $newBank) || $oldNumber === '' || !Transaction::accountReady()) {
+            return;
+        }
+        if (Db::queryOne("SELECT id FROM bank_account WHERE account_number = ? AND bank_name = ?", "ss", $oldNumber, $oldBank)) {
+            return;
+        }
+        // A transaction of a file imported without its bank has the number only
+        $moved = Db::execute("UPDATE bank_transaction t
+                LEFT JOIN bank_transaction known ON known.uuid = t.uuid AND known.account_number = ?
+                SET t.account_number = ?, t.bank_name = ?
+                WHERE t.account_number = ? AND (t.bank_name = ? OR t.bank_name IS NULL) AND known.id IS NULL",
+            "sssss", $newNumber, $newNumber, $newBank, $oldNumber, $oldBank)->affected_rows;
+        Db::execute("UPDATE IGNORE bank_transaction_deleted SET account_number = ? WHERE account_number = ?", "ss", $newNumber, $oldNumber);
+        if ($moved > 0) {
+            Logger::info("Account $oldNumber@$oldBank renamed $newNumber@$newBank: $moved transaction(s) moved with it");
+        }
     }
 
     /**
@@ -284,8 +351,9 @@ final class Bank {
     #[ApiRoute('/bank', method: 'DELETE', admin: true, changes: ['accounts'])]
     public static function delete(int $id): bool
     {
-        self::existingAccount($id);
+        $account = self::existingAccount($id);
         Db::execute("DELETE FROM bank_account WHERE id = ?", "i", $id);
+        BalanceAlert::dropAlerts((string)$account['account_number'], (string)$account['bank_name']);
         return true;
     }
 
@@ -311,13 +379,23 @@ final class Bank {
      * fingerprint of its keyring (the one trusted, else the one woob would ask to trust,
      * to compare with the one published by the woob maintainers).
      *
-     * @return array{repository: string, trusted: bool, fingerprint: string|null, error: string|null}
-     *         error: why the fingerprint is unknown (repository not reachable), null if none
+     * With the state of the encryption of the bank credentials (Woob::credentialsStatus()):
+     * key configured or not, credentials encrypted, still in clear, or that the configured
+     * key no longer decrypts.
+     *
+     * @return array<string, mixed> repository, trusted, fingerprint, error (why the
+     *         fingerprint is unknown: repository not reachable, null if none), credentials
+     *         (key, settings, encrypted, clear, undecryptable; or error: an invalid key)
      */
     #[ApiRoute('/bank/woob', method: 'GET', admin: true)]
     public static function woob(): array
     {
-        return WoobRepository::status();
+        try {
+            $credentials = Woob::credentialsStatus();
+        } catch (Exception $e) {
+            $credentials = ['key' => false, 'error' => $e->getMessage()];
+        }
+        return WoobRepository::status() + ['credentials' => $credentials];
     }
 
     /**
@@ -507,19 +585,7 @@ final class Bank {
             throw new ApiError("A bank named $backend is already configured in woob", 409, 'bank_exists', ['bank' => $backend]);
         }
 
-        // Every setting of the module is given, required ones present, values on one line,
-        // checked against the module's rules. An optional setting left empty is not written:
-        // woob then takes its own default, and refuses an empty value for a setting whose
-        // default is not empty (boursorama: identity)
-        $params = [];
-        foreach (Woob::moduleFields($module)['fields'] as $field) {
-            $value = self::settingValue($field, $settings);
-            self::checkSetting($field, $value);
-            if ($value !== '' || $field['required']) {
-                $params[$field['key']] = $value;
-            }
-        }
-
+        $params = self::moduleSettings($module, $settings);
         try {
             Woob::addBackend($module, $backend, $params);
         } catch (Exception $e) {
@@ -530,6 +596,99 @@ final class Bank {
         // Replaces the name of a former connection of the same woob name, if any
         self::saveBackendLabel($backend, $label);
         return ['backend' => $backend, 'label' => $label, 'accounts' => $accounts ?? [], 'two_factor' => $accounts === null];
+    }
+
+    /**
+     * Settings of a woob module as sent by the portal, checked: every setting of the module
+     * is given, required ones present, values on one line, checked against the module's
+     * rules. An optional setting left empty is not written: woob then takes its own
+     * default, and refuses an empty value for a setting whose default is not empty
+     * (boursorama: identity).
+     *
+     * @param string $module   The woob module
+     * @param mixed  $settings The settings sent: key => value (anything else: no setting)
+     * @return array<string, string> The settings to write: key => value
+     * @throws Error If a setting is missing or invalid
+     */
+    private static function moduleSettings(string $module, mixed $settings): array
+    {
+        $params = [];
+        foreach (Woob::moduleFields($module)['fields'] as $field) {
+            $value = self::settingValue($field, $settings);
+            self::checkSetting($field, $value);
+            if ($value !== '' || $field['required']) {
+                $params[$field['key']] = $value;
+            }
+        }
+        return $params;
+    }
+
+    /**
+     * Edit the credentials of a connected bank (administrators) without removing it: a
+     * changed password, or a key (CARBURE_SECRET_KEY) lost, the credentials encrypted with
+     * it then unreadable. Every setting of its module is typed again, checked as when the
+     * bank is connected, and replaces those woob keeps (encrypted with the current key, if
+     * any). Its name, its followed accounts and their transactions are kept.
+     *
+     * woob then connects to the bank: if the bank refuses the new credentials, the previous
+     * ones are written back (a typing error does not lose those that worked) and the error
+     * is returned; if it asks a two-factor authentication, the new credentials are kept
+     * (two_factor true), the authentication approved at the next interactive listing or
+     * synchronization.
+     *
+     * @param string $backend  Name of the woob backend (e.g. bnp_2)
+     * @param mixed  $settings The settings of its module (login, password...): key => value
+     *                         (anything else is taken as no setting, as sent by the client)
+     * @return array{backend: string, accounts: list<array<string, mixed>>, two_factor: bool}
+     *               backend, accounts woob lists with the new credentials
+     *               [{bankId, account_number, bank_name, label, balance, currency, followed}],
+     *               two_factor (the bank asks a two-factor authentication)
+     * @throws Error If the bank is unknown, a setting is missing or invalid, or the bank
+     *               refuses the credentials
+     */
+    #[ApiRoute('/bank/backend/credentials', method: 'PUT', admin: true, changes: ['accounts'])]
+    public static function updateCredentials(string $backend, mixed $settings = []): array
+    {
+        $module = self::configuredModule($backend);
+        $params = self::moduleSettings($module, $settings);
+        try {
+            $previous = Woob::updateBackend($module, $backend, $params);
+        } catch (Exception $e) {
+            throw new ApiError($e->getMessage(), 400, 'bank_credentials_not_saved', ['cause' => $e->getMessage()]);
+        }
+
+        try {
+            $accounts = self::discover($backend);
+        } catch (Exception $e) {
+            if (Woob::needsTwoFactor($e->getMessage())) {
+                Logger::info("The bank $backend asks a two-factor authentication with its new credentials");
+                return ['backend' => $backend, 'accounts' => [], 'two_factor' => true];
+            }
+            Woob::restoreBackend($backend, $previous);
+            Logger::warn("The bank $backend refused its new credentials: the previous ones are kept");
+            throw self::refusalError($module, $e->getMessage());
+        }
+        return ['backend' => $backend, 'accounts' => $accounts, 'two_factor' => false];
+    }
+
+    /**
+     * Module of a bank connected in woob.
+     *
+     * @param string $backend Name of the woob backend
+     * @return string The woob module
+     * @throws Error If the backend name is invalid (400) or the bank is not configured in woob (404)
+     */
+    private static function configuredModule(string $backend): string
+    {
+        if (!preg_match(Woob::BACKEND_NAME, $backend)) {
+            throw new ApiError("Invalid bank name (lowercase letters, digits, - and _)", 400, 'bank_name_invalid');
+        }
+        foreach (Woob::listBackends() as $configured) {
+            if ($configured['name'] === $backend && preg_match(Woob::MODULE_NAME, (string)$configured['module'])) {
+                return (string)$configured['module'];
+            }
+        }
+        throw new ApiError("Bank not configured in woob", 404, 'bank_not_configured');
     }
 
     /**
@@ -773,7 +932,7 @@ final class Bank {
      *
      * @param string|null $token The sync token passed as query parameter (deprecated)
      * @return bool True for an authenticated user, false for the scheduler
-     * @throws Error If the caller is not allowed
+     * @throws Error If the caller is not allowed (401), or is a read-only member (403)
      */
     private static function checkSyncAccess(?string $token): bool
     {
@@ -784,6 +943,8 @@ final class Bank {
         }
 
         if (Jwt::checkAuthorization()) {
+            // The route is a GET: a read-only member is refused here, not by its attribute
+            User::requireWriter();
             return true;
         }
 
@@ -862,7 +1023,7 @@ final class Bank {
         set_time_limit(0);
 
         // The debug logs of woob may show bank data: only for an administrator
-        $debug = $user && Config::get('woob_debug') && User::isAdmin();
+        $debug = $user && Config::value('woob_debug') && User::isAdmin();
 
         // Acquire exclusive lock to prevent concurrent syncs
         $lockAcquired = (Db::select("SELECT GET_LOCK('bank_sync', 0) AS locked")->fetch_assoc()['locked'] ?? 0);
@@ -912,7 +1073,8 @@ final class Bank {
      * For the scheduler (no user, never interactive), when the bank asks a validation
      * in its app, the account is synchronized again after woob_2fa_wait seconds, up to
      * woob_2fa_retries times: the validation may have been done in the meantime. Only
-     * this account waits; the result of the last attempt is recorded and notified.
+     * this account waits; the result of the last attempt is recorded and notified. Not
+     * after a validation that woob already waited for in vain (Woob::appValidationFailed()).
      *
      * @param string $bankId      The bank id (account_number@bank_name)
      * @param bool   $interactive Allow the bank to ask a two-factor authentication
@@ -923,11 +1085,12 @@ final class Bank {
     private static function syncAccount(string $bankId, bool $interactive, bool $debug, bool $scheduled = false): bool
     {
         $created = [];
-        $retries = $scheduled && !$interactive ? self::intSetting('woob_2fa_retries', 1, 0, 5) : 0;
+        $retries = $scheduled && !$interactive ? self::intSetting('woob_2fa_retries', 0, 5) : 0;
         for ($attempt = 0; ; $attempt++) {
             [$attemptCreated, $error, $note] = self::syncAttempt($bankId, $interactive, $debug);
             $created = array_merge($created, $attemptCreated);
-            if ($attempt >= $retries || !Woob::needsTwoFactor($error)) {
+            // A validation already waited for (several minutes) in vain is not tried again
+            if ($attempt >= $retries || !Woob::needsTwoFactor($error) || Woob::appValidationFailed($error)) {
                 break;
             }
             self::waitForValidation($bankId, $attempt + 1, $retries);
@@ -941,6 +1104,7 @@ final class Bank {
         self::notifyBankUsers($bankId, $status, $error);
         self::alertLargeExpenses($bankId, $created);
         self::alertRuleMatches($created);
+        self::alertScams($created);
 
         // The clients see the account as soon as it is synchronized, not at the end of
         // the synchronization of every account
@@ -950,7 +1114,7 @@ final class Bank {
     }
 
     /**
-     * One synchronization of an account: its accounts listed, coming then history. The coming transactions
+     * One synchronization of an account: its accounts listed (its balance kept), coming then history. The coming transactions
      * are best effort: their failure does not prevent the history, it is only noted
      * (unless the bank asks a validation, which the history would ask too).
      *
@@ -966,13 +1130,13 @@ final class Bank {
             // The accounts are listed first: some modules only find the account afterwards (#43)
             Webservice::sendProgress("Syncing $bankId (accounts)...");
             $account = Woob::findAccount($bankId, $interactive, ...self::woobCallbacks($bankId, $debug));
-            self::recordBalance($bankId, $account['balance'] ?? null);
-            self::recordType($bankId, $account['type'] ?? null);
         } catch (Exception $e) {
             Logger::error("Error syncing $bankId: " . $e->getMessage());
             Webservice::sendProgress("Error syncing $bankId: " . $e->getMessage());
             return [[], $e->getMessage(), ''];
         }
+        self::recordBalance($bankId, $account);
+        self::recordType($bankId, $account['type'] ?? null);
 
         [$created, $comingError] = self::syncComing($bankId, $interactive, $debug);
         try {
@@ -1025,7 +1189,7 @@ final class Bank {
      */
     private static function waitForValidation(string $bankId, int $attempt, int $retries): void
     {
-        $seconds = self::intSetting('woob_2fa_wait', 15, 0, 300);
+        $seconds = self::intSetting('woob_2fa_wait', 0, 300);
         Logger::info("Validation asked by the bank of $bankId: new attempt in $seconds s ($attempt/$retries)");
         Webservice::sendProgress("Waiting for a validation $bankId: new attempt in $seconds s ($attempt/$retries)");
         $sleep = self::$sleep ?? fn(int $s) => sleep($s);
@@ -1036,27 +1200,24 @@ final class Bank {
     }
 
     /**
-     * An integer setting, bounded; its default when it is not set or not a number.
+     * An integer setting, bounded; its default (Config::DEFAULTS) when it is not set or
+     * not a number.
      *
-     * @param string $key     The setting key
-     * @param int    $default The value when the setting is not set
-     * @param int    $min     The lowest value
-     * @param int    $max     The highest value
+     * @param string $key The setting key (one of Config::DEFAULTS)
+     * @param int    $min The lowest value
+     * @param int    $max The highest value
      * @return int
      */
-    private static function intSetting(string $key, int $default, int $min, int $max): int
+    private static function intSetting(string $key, int $min, int $max): int
     {
-        try {
-            $value = Config::get($key);
-        } catch (Exception $e) {
-            return $default;
-        }
-        return is_numeric($value) ? max($min, min($max, (int)$value)) : $default;
+        $value = Config::value($key);
+        return is_numeric($value) ? max($min, min($max, (int)$value)) : (int)Config::DEFAULTS[$key];
     }
 
     /**
      * End of a synchronization: categories of the new transactions, budget alerts of
-     * the month (BudgetAlert) and insight alerts (InsightAlert), cleanup of the old logs, then
+     * the month (BudgetAlert), insight alerts (InsightAlert) and balance alerts
+     * (BalanceAlert), cleanup of the old logs, then
      * the completion event.
      *
      * @param bool $synced At least one account was synchronized
@@ -1073,6 +1234,7 @@ final class Bank {
             Webservice::sendProgress("Checking the budgets...");
             BudgetAlert::check();
             InsightAlert::check();
+            BalanceAlert::check();
         }
 
         // Delete the log files older than the retention: a cleanup must not fail the sync
@@ -1138,29 +1300,6 @@ final class Bank {
     }
 
     /**
-     * Store the balance of an account as the bank gave it (shown in the Balances tab). The
-     * clients reload the accounts when it changed.
-     *
-     * @param string $bankId  The account (account_number@bank_name)
-     * @param mixed  $balance The balance listed by woob (ignored when not a number)
-     * @return void
-     */
-    private static function recordBalance(string $bankId, mixed $balance): void
-    {
-        if (!is_numeric($balance)) {
-            return;
-        }
-        [$number, $bank] = explode('@', $bankId, 2);
-        $balance = round((float)$balance, 2);
-        $previous = Db::queryOne("SELECT balance FROM bank_account WHERE account_number = ? AND bank_name = ? LIMIT 1", "ss", $number, $bank);
-        Db::execute("UPDATE bank_account SET balance = ?, balance_at = NOW() WHERE account_number = ? AND bank_name = ?",
-            "dss", $balance, $number, $bank);
-        if ($previous === null || $previous['balance'] === null || (float)$previous['balance'] !== $balance) {
-            Changes::touch('accounts');
-        }
-    }
-
-    /**
      * Store the type of an account as the bank gave it (the checking accounts are listed first).
      *
      * @param string $bankId The account (account_number@bank_name)
@@ -1174,6 +1313,36 @@ final class Bank {
         }
         [$number, $bank] = explode('@', $bankId, 2);
         Db::execute("UPDATE bank_account SET account_type = ? WHERE account_number = ? AND bank_name = ?", "iss", (int)$type, $number, $bank);
+    }
+
+    /**
+     * Store the balance of an account as listed by woob at the start of its synchronization.
+     * A balance the bank does not give (not a number) keeps the one read before; nothing is
+     * kept before the migration 2026-12-19_bank_account_balance_currency. The clients reload
+     * the accounts when the balance moved.
+     *
+     * @param string       $bankId  The account (account_number@bank_name)
+     * @param array<mixed> $account The account listed by woob (balance, currency)
+     * @return void
+     */
+    private static function recordBalance(string $bankId, array $account): void
+    {
+        $balance = $account['balance'] ?? null;
+        if (!is_numeric($balance) || !self::balanceReady()) {
+            return;
+        }
+        $balance = round((float)$balance, 2);
+        $currency = $account['currency'] ?? null;
+        $currency = is_string($currency) && preg_match('/^[A-Z]{3}$/', $currency) ? $currency : null;
+        [$number, $bank] = explode('@', $bankId, 2);
+        $previous = Db::queryOne("SELECT balance, balance_currency FROM bank_account WHERE account_number = ? AND bank_name = ? LIMIT 1",
+            "ss", $number, $bank);
+        Db::execute("UPDATE bank_account SET balance = ?, balance_currency = ?, balance_at = NOW() WHERE account_number = ? AND bank_name = ?",
+            "dsss", $balance, $currency, $number, $bank);
+        if ($previous === null || $previous['balance'] === null || (float)$previous['balance'] !== $balance
+            || $previous['balance_currency'] !== $currency) {
+            Changes::touch('accounts');
+        }
     }
 
     /**
@@ -1269,9 +1438,9 @@ final class Bank {
         if (empty($transactions)) {
             return 0;
         }
-        // A rule with an amount only matches the transactions of this amount
-        $rules = array_values(array_filter(Category::loadKeywords(), fn(array $rule): bool => (int)$rule['notify'] === 1));
-        if (!$rules) {
+        // The rules marked "notify", in their order (a rule with an amount only matches the transactions of this amount)
+        $rules = new RuleMatcher(array_values(array_filter(Rule::all(), fn(array $rule): bool => (int)$rule['notify'] === 1)));
+        if (!$rules->rules()) {
             return 0;
         }
 
@@ -1279,18 +1448,49 @@ final class Bank {
         $users = Db::select("SELECT id, language FROM users", "")->fetch_all(MYSQLI_ASSOC);
         $sent = 0;
         foreach ($transactions as $transaction) {
-            $label = strtoupper((string)$transaction['label']);
-            foreach ($rules as $rule) {
-                if (!Category::matches($rule, $label, $transaction['amount'] ?? null)) {
-                    continue;
-                }
-                $sent += self::notifyRuleMatch($users, $transaction, $rule['keyword']);
-                // One notification per transaction, even if several rules match
-                break;
+            // One notification per transaction, even if several rules match
+            $rule = $rules->first((string)$transaction['label'], $transaction['amount'] ?? null);
+            if ($rule !== null) {
+                $sent += self::notifyRuleMatch($users, $transaction, Rule::title($rule));
             }
         }
         if ($sent > 0) {
             Logger::info("$sent rule notification(s) sent");
+        }
+        return $sent;
+    }
+
+    /**
+     * Notify the household of the new transactions whose label is a scam reported in
+     * ScamPrint (lab option, off by default): one notification per transaction and user.
+     * The referential is downloaded again first when it is a day old.
+     *
+     * @param array<array<string, mixed>> $transactions The new transactions (label, type, amount, date)
+     * @return int The number of notifications sent
+     */
+    public static function alertScams(array $transactions): int
+    {
+        if (empty($transactions) || !ScamPrint::enabled()) {
+            return 0;
+        }
+        ScamPrint::refresh();
+        $users = Db::select("SELECT id, language FROM users", "")->fetch_all(MYSQLI_ASSOC);
+        $sent = 0;
+        foreach ($transactions as $transaction) {
+            $label = stripslashes((string)$transaction['label']);
+            if (ScamPrint::match($label, (int)($transaction['type'] ?? 0), (float)$transaction['amount']) === null) {
+                continue;
+            }
+            foreach ($users as $user) {
+                $language = (string)$user['language'];
+                Notification::notify((int)$user['id'], 'scam', Messages::t($language, 'scam_title'),
+                    Messages::transaction($language, $label, (float)$transaction['amount'], $transaction['date'] ?? null),
+                    Transaction::countUnpointed());
+                $sent++;
+            }
+        }
+        if ($sent > 0) {
+            Logger::info("$sent ScamPrint notification(s) sent");
         }
         return $sent;
     }

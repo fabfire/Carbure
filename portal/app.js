@@ -24,6 +24,7 @@ import { createUserModule } from './modules/userModule.js';
 import { createProfileModule } from './modules/profileModule.js';
 import { createTrendsModule } from './modules/trendsModule.js';
 import { createTrendCategoriesModule } from './modules/trendCategoriesModule.js';
+import { createTrendTablesModule } from './modules/trendTablesModule.js';
 import { createRulesModule } from './modules/rulesModule.js';
 import { createSyncModule } from './modules/syncModule.js';
 import { createAccountsModule } from './modules/accountsModule.js';
@@ -41,6 +42,8 @@ import { createMfaModule } from './modules/mfaModule.js';
 import { createBackupModule } from './modules/backupModule.js';
 import { createPurgeModule } from './modules/purgeModule.js';
 import { createChangesModule } from './modules/changesModule.js';
+import { createDevicesModule } from './modules/devicesModule.js';
+import { createLabModule } from './modules/labModule.js';
 
 /**
  * Base URL of the API: the portal is served at <server>/portal/ and the API at
@@ -55,7 +58,7 @@ const API_BASE_URL = new URL('../api', new URL('.', window.location.href)).href;
 const DEMO_ACCOUNT = { username: 'demo', password: 'carbure' };
 
 /** Tabs reserved to administrators */
-const ADMIN_TABS = ['rules', 'categories', 'accounts', 'users', 'logs', 'config', 'sync', 'push', 'backup', 'purge', 'api'];
+const ADMIN_TABS = ['rules', 'categories', 'accounts', 'users', 'devices', 'logs', 'config', 'sync', 'push', 'backup', 'purge', 'lab'];
 
 /**
  * Tabs grouped under "Administration" in the navigation of the administrators (the
@@ -63,20 +66,21 @@ const ADMIN_TABS = ['rules', 'categories', 'accounts', 'users', 'logs', 'config'
  */
 const ADMINISTRATION_TABS = [
     { key: 'users', icon: 'people', label: 'tabUsers' },
+    // Every device of the platform: mobile apps and web browsers of every user (#576)
+    { key: 'devices', icon: 'devices', label: 'tabDevices' },
     { key: 'categories', icon: 'category', label: 'tabCategories' },
     { key: 'sync', icon: 'sync', label: 'tabSync' },
     { key: 'push', icon: 'notifications_active', label: 'tabPush' },
     { key: 'agents', icon: 'smart_toy', label: 'tabAgents' },
     { key: 'logs', icon: 'receipt_long', label: 'tabLogs' },
-    { key: 'config', icon: 'tune', label: 'tabSettings' },
     { key: 'backup', icon: 'backup', label: 'tabBackup' },
     { key: 'purge', icon: 'delete_sweep', label: 'tabPurge' },
-    // Swagger UI of the API (/swagger/), framed by the portal
-    { key: 'api', icon: 'api', label: 'tabApi' }
+    { key: 'lab', icon: 'science', label: 'tabLab' },
+    // The settings of the platform, at the far right of the menu
+    { key: 'config', icon: 'tune', label: 'tabSettings' }
 ];
 import * as formatters from './utils/formatters.js';
 import { badgeStyle } from './utils/categoryIcons.js';
-import { swaggerFramed } from './utils/apiDocs.js';
 
 const { createApp } = Vue;
 
@@ -112,6 +116,7 @@ const app = createApp({
         createProfileModule(() => apiService),
         createTrendsModule(() => apiService),
         createTrendCategoriesModule(() => apiService),
+        createTrendTablesModule(),
         createRulesModule(() => apiService),
         createSyncModule(() => apiService),
         createAccountsModule(() => apiService),
@@ -128,7 +133,9 @@ const app = createApp({
         createMfaModule(() => apiService),
         createBackupModule(() => apiService),
         createPurgeModule(() => apiService),
-        createChangesModule(() => apiService)
+        createChangesModule(() => apiService),
+        createDevicesModule(() => apiService),
+        createLabModule(() => apiService)
     ],
 
     data() {
@@ -163,11 +170,9 @@ const app = createApp({
             administrationTabs: ADMINISTRATION_TABS,
             administrationTab: ADMINISTRATION_TABS[0].key,
             // API sub-tab: Swagger UI refused in a frame (by a reverse proxy)
-            apiDocsBlocked: false,
             
             // Authentication state
             isAuthenticated: false,
-            authToken: null,
             username: localStorage.getItem('username'),
             loginForm: {
                 username: '',
@@ -302,18 +307,6 @@ const app = createApp({
     },
 
     methods: {
-        /**
-         * API sub-tab: tells when the frame does not show Swagger UI (refused by the
-         * X-Frame-Options or frame-ancestors header of a reverse proxy)
-         * @param {Event} event - load of the frame
-         */
-        onApiDocsLoad(event) {
-            const framed = swaggerFramed(event.target);
-            if (framed !== null) {
-                this.apiDocsBlocked = !framed;
-            }
-        },
-
         // === Localization Methods ===
         
         /**
@@ -576,6 +569,9 @@ const app = createApp({
                 case 'purge':
                     this.loadPurgeInfo();
                     break;
+                case 'lab':
+                    this.loadLab();
+                    break;
                 case 'agents':
                     this.loadAgents();
                     break;
@@ -591,6 +587,9 @@ const app = createApp({
                     break;
                 case 'users':
                     this.loadUsers();
+                    break;
+                case 'devices':
+                    this.loadAllDevices();
                     break;
                 case 'profile':
                     // Profile form is filled by openProfile()
@@ -627,6 +626,10 @@ const app = createApp({
 
         formatDate(dateString) {
             return formatters.formatDate(dateString, this.intlLocale);
+        },
+
+        formatShortDate(dateString) {
+            return formatters.formatShortDate(dateString, this.intlLocale);
         },
 
         getTransactionIcon(type) {
@@ -696,10 +699,13 @@ const app = createApp({
                     // The portal supports the second factor: a challenge may come instead of the
                     // session; the cookie of a trusted browser is sent
                     credentials: 'same-origin',
+                    // The session is kept by the browser in an HttpOnly cookie: no token for the
+                    // scripts of the page
                     body: JSON.stringify({
                         username: this.loginForm.username,
                         password: this.loginForm.password,
-                        mfa: true
+                        mfa: true,
+                        cookie: true
                     })
                 });
 
@@ -717,11 +723,11 @@ const app = createApp({
                     return;
                 }
 
-                if (!data || !data.token) {
-                    throw new Error('Token non reçu');
+                if (!data || !data.cookie) {
+                    throw new Error(this.t('loginError'));
                 }
 
-                await this.openSession(data.token);
+                await this.openSession();
 
             } catch (error) {
                 console.error('Login error:', error);
@@ -745,17 +751,14 @@ const app = createApp({
         },
 
         /**
-         * Opens the session of the user of the login form with his JWT
-         * @param {string} token - JWT
+         * Opens the session of the user of the login form (the API has set the session cookie)
          * @returns {Promise<void>}
          */
-        async openSession(token) {
-            // Store authentication data
-            this.authToken = token;
+        async openSession() {
             this.isAuthenticated = true;
 
-            // Save to localStorage
-            localStorage.setItem('authToken', token);
+            // The name only (shown at the next visit while the session is checked): the
+            // session itself is the HttpOnly cookie, out of reach of the scripts
             localStorage.setItem('username', this.loginForm.username);
             this.username = this.loginForm.username;
 
@@ -782,19 +785,26 @@ const app = createApp({
         logout() {
             this.closeUserMenu();
             this.showNavDrawer = false;
+            const signedIn = this.isAuthenticated;
             this.isAuthenticated = false;
-            this.authToken = null;
             this.currentUser = null;
             this.activeTab = 'transactions';
             this.loginForm.password = '';
             this.mfaLogin = null;
+            // The banners of the administrators are not shown to the next user (#568)
+            this.schemaStatus = null;
+            this.releaseStatus = null;
             this.stopChangeWatch();
-            localStorage.removeItem('authToken');
             localStorage.removeItem('username');
             this.username = null;
-            
-            // Reinitialize services without token
-            apiService = createApiService(this.apiBaseUrl, null);
+
+            // The API removes the session cookie (unreadable by the portal)
+            if (signedIn) {
+                apiService.logout().catch(() => {});
+            }
+
+            // Reinitialize services without session
+            apiService = createApiService(this.apiBaseUrl, false);
             budgetStore = createBudgetStore(apiService);
         },
 
@@ -803,7 +813,7 @@ const app = createApp({
          * @returns {Promise<void>}
          */
         async startSession() {
-            apiService = createApiService(this.apiBaseUrl, this.authToken, () => this.sessionExpired(), () => this.setupRequired(),
+            apiService = createApiService(this.apiBaseUrl, true, () => this.sessionExpired(), () => this.setupRequired(),
                 (changes, written) => this.serverChanges(changes, written));
             budgetStore = createBudgetStore(apiService);
 
@@ -829,15 +839,22 @@ const app = createApp({
         },
 
         /**
-         * Checks if user is already authenticated from localStorage
+         * Reopens the session of the previous visit: the session cookie (HttpOnly) is
+         * checked by the first requests, a 401 going back to the login screen
          */
         checkAuthentication() {
             // URL of the API typed by older versions of the login screen
             localStorage.removeItem('apiUrl');
 
-            const token = localStorage.getItem('authToken');
-            if (token) {
-                this.authToken = token;
+            // Token kept by older versions in the storage of the page, readable by any
+            // script: removed, the user logs in once more to get the session cookie
+            if (localStorage.getItem('authToken') !== null) {
+                localStorage.removeItem('authToken');
+                localStorage.removeItem('username');
+                this.username = null;
+                return;
+            }
+            if (localStorage.getItem('username')) {
                 this.isAuthenticated = true;
             }
         },

@@ -17,7 +17,7 @@ class TransactionTest extends TestCase
     {
         $this->assertSame('PRLV SEPA EDF ', Transaction::cleanLabel('PRLV SEPA EDF MDT/123'));
 
-        // Known limitation: the greedy regex only removes the last part (see TODO.md).
+        // Known limitation: the greedy regex only removes the last part (#705).
         // Changing it would change the labels, thus the transaction UUIDs.
         $this->assertSame('PRLV SEPA EDF ECH/010126 ', Transaction::cleanLabel('PRLV SEPA EDF ECH/010126 MDT/123'));
     }
@@ -235,5 +235,21 @@ class TransactionTest extends TestCase
         // A part of a split one is changed with its transaction
         $this->assertFalse(Transaction::enteredByHand(['split_of' => 4, 'bank_name' => 'bnp', 'uuid' => $hand]));
         $this->assertFalse(Transaction::enteredByHand(['split_of' => 4, 'bank_name' => 'manual', 'uuid' => md5('a')]));
+    }
+
+    public function testSameAccount()
+    {
+        $followed = ['111' => true, '222' => true];
+        // #528: two followed accounts are told apart, by their number
+        $this->assertTrue(Transaction::sameAccount('111', '111', $followed));
+        $this->assertFalse(Transaction::sameAccount('111', '222', $followed));
+        // Saved without account, or on a number not followed (a file, an account edited): the same
+        $this->assertTrue(Transaction::sameAccount('', '222', $followed));
+        $this->assertTrue(Transaction::sameAccount('FR76111', '222', $followed));
+        // Received without account or from one not followed (a file imported as it is): the same
+        $this->assertTrue(Transaction::sameAccount('111', '', $followed));
+        $this->assertTrue(Transaction::sameAccount('111', 'FR76222', $followed));
+        // Before the migration (no account followed known): the UUID alone
+        $this->assertTrue(Transaction::sameAccount('111', '222', []));
     }
 }

@@ -20,6 +20,7 @@ use Carbure\Lib\ApiRoute;
 use Carbure\Lib\Db;
 use Carbure\Lib\Logger;
 use Carbure\Lib\Month;
+use Carbure\Lib\Schema;
 use Carbure\Lib\SqlTables;
 use Error;
 use Throwable;
@@ -42,14 +43,14 @@ final class Insight {
      * Tables an insight can read: the budget data
      */
     public const READABLE_TABLES = ['bank_account', 'bank_backend', 'bank_transaction', 'bank_transaction_category',
-        'bank_transaction_category_keyword', 'budget', 'tag', 'transaction_tag'];
+        'bank_transaction_category_keyword', 'budget', 'category_rule', 'category_rule_condition', 'tag', 'transaction_tag'];
 
     /**
      * Tables refused even as a word of the query: every other table of sql/carbure.sql
      * (credentials, MFA secrets, OAuth, settings... a unit test keeps the list in sync with
      * the schema) and the system schemas
      */
-    public const REFUSED_TABLES = ['api_tokens', 'bank_transaction_deleted', 'budget_alert', 'budget_alert_threshold', 'budget_insight', 'data_change', 'devices', 'insight_alert',
+    public const REFUSED_TABLES = ['api_tokens', 'bank_transaction_deleted', 'balance_alert', 'budget_alert', 'budget_alert_threshold', 'budget_insight', 'data_change', 'devices', 'insight_alert',
         'mfa_recovery_code', 'mfa_trusted_browser', 'oauth_clients', 'oauth_codes', 'schema_migrations', 'settings',
         'user_browser', 'user_mfa', 'user_notification', 'users',
         'mysql', 'information_schema', 'performance_schema', 'sys'];
@@ -67,11 +68,6 @@ final class Insight {
     public static float $maxSeconds = 5.0;
 
     /**
-     * Whether budget_insight.enabled exists (migration 2026-11-01_insight_enabled), read once
-     */
-    private static ?bool $ready = null;
-
-    /**
      * All the insights with their SQL (administrators).
      *
      * @return list<array<string, mixed>> The insights: id, name, color, icon, sql, enabled (once the
@@ -86,11 +82,6 @@ final class Insight {
     }
 
     /**
-     * Whether budget_insight.position exists (migration 2026-11-07_insight_position), read once
-     */
-    private static ?bool $positionReady = null;
-
-    /**
      * Whether the insights can be ordered: the migration 2026-11-07_insight_position is
      * applied (before it, they are sorted by id). Read once per request.
      *
@@ -98,8 +89,7 @@ final class Insight {
      */
     public static function positionReady(): bool
     {
-        return self::$positionReady ??= Db::queryOne("SELECT 1 FROM information_schema.COLUMNS
-            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'budget_insight' AND COLUMN_NAME = 'position'", "") !== null;
+        return Schema::hasColumn('budget_insight', 'position');
     }
 
     /**
@@ -152,8 +142,7 @@ final class Insight {
      */
     public static function ready(): bool
     {
-        return self::$ready ??= Db::queryOne("SELECT 1 FROM information_schema.COLUMNS
-            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'budget_insight' AND COLUMN_NAME = 'enabled'", "") !== null;
+        return Schema::hasColumn('budget_insight', 'enabled');
     }
 
     /**

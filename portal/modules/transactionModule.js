@@ -9,7 +9,7 @@
 
 import { withSplitParts } from './splitModule.js';
 import { MAX_TAG_SELECTION } from './tagsModule.js';
-import { EMPTY_FILTERS, searchParams } from './searchModule.js';
+import { EMPTY_FILTERS, isSearchText, searchParams } from './searchModule.js';
 
 // What a bank adds around the merchant: kind of operation first, references after
 const LABEL_PREFIX = /^(FACTURE CARTE DU \d{4,8}|PAIEMENT (PAR )?CB|CB|CARTE|PRLV( SEPA)?|VIREMENT( SEPA)?|VIR( SEPA)?( INST)?|RETRAIT( DAB)?|CHQ|CHEQUE)\s+/;
@@ -188,7 +188,7 @@ export function createTransactionModule(getApiService) {
              * @returns {boolean}
              */
             isSearching() {
-                return this.searchQuery.trim().length >= 2 || (this.searchFilterCount || 0) > 0;
+                return isSearchText(this.searchQuery) || (this.searchFilterCount || 0) > 0;
             },
 
             /**
@@ -345,6 +345,8 @@ export function createTransactionModule(getApiService) {
                         this.loadTags?.();
                     }
                     this.loadRecurring(month, year);
+                    // Balances of the accounts, above the transactions (#652)
+                    this.loadBalances?.();
                 } catch (err) {
                     if (err.name === 'AbortError') {
                         return;
@@ -493,7 +495,13 @@ export function createTransactionModule(getApiService) {
                 if (!this.ruleCategories.length && getApiService()) {
                     getApiService().fetchCategories().then(c => { this.ruleCategories = c; }).catch(() => {});
                 }
-                this.$nextTick(() => document.querySelector('.modal-form .category-picker-button')?.focus());
+                // Label reported in ScamPrint (lab option): where to report a fraud
+                if (transaction.scam && this.loadScamprintInfo) {
+                    this.loadScamprintInfo();
+                }
+                // A read-only member has no picker: the focus goes to the close button of the dialog
+                this.$nextTick(() => (document.querySelector('.modal-form .category-picker-button')
+                    || document.querySelector('.modal-form .modal-close'))?.focus());
             },
 
             /**

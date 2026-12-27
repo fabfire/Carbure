@@ -10,7 +10,8 @@
  *
  * Not in the table devices: a browser receives no push notification and is not a "known
  * device" that skips the second factor. Removing a browser only forgets it: its session
- * (JWT) stays valid until it expires. The browsers unused for DAYS days are forgotten.
+ * (JWT) stays valid until it expires or is revoked (password change, DELETE
+ * /user/sessions). The browsers unused for DAYS days are forgotten.
  *
  * @author     Ludovic Toinel
  * @copyright  2026 Carbure App
@@ -21,6 +22,7 @@ namespace Carbure\Resources;
 use Carbure\Lib\ApiRoute;
 use Carbure\Lib\Db;
 use Carbure\Lib\Jwt;
+use Carbure\Lib\Schema;
 use Carbure\Lib\Webservice;
 use Error;
 
@@ -37,9 +39,6 @@ final class Browser {
 
     /** Characters of the browser label kept (User-Agent) */
     private const LABEL_LENGTH = 200;
-
-    /** Whether the table user_browser exists (null: not checked yet) */
-    private static ?bool $table = null;
 
     /**
      * Web browsers of the authenticated user, the last used first; current marks the one
@@ -60,7 +59,7 @@ final class Browser {
      * @return bool True if forgotten
      * @throws Error If it does not exist or belongs to another user (404)
      */
-    #[ApiRoute('/user/browser', method: 'DELETE', changes: [])]
+    #[ApiRoute('/user/browser', method: 'DELETE', changes: [], self: true)]
     public static function delete(int $id): bool
     {
         if (!self::available()
@@ -90,6 +89,35 @@ final class Browser {
             unset($row['token_hash']);
             return $row;
         }, $rows);
+    }
+
+    /**
+     * Web browsers of every user, for the administrators (Administration → Devices,
+     * #576), the last used first.
+     *
+     * @return list<array<string, mixed>> id, user_id, username, label (User-Agent),
+     *               created_at, last_login
+     */
+    public static function all(): array
+    {
+        if (!self::available()) {
+            return [];
+        }
+        return Db::select("SELECT b.id, b.user_id, u.username, b.label, b.created_at, b.last_login
+            FROM user_browser b JOIN users u ON u.id = b.user_id
+            ORDER BY b.last_login DESC, b.id DESC", "")->fetch_all(MYSQLI_ASSOC);
+    }
+
+    /**
+     * Forget a browser of any user (administrators): listed again at its next login, its
+     * session is not closed.
+     *
+     * @param int $id The browser
+     * @return bool True if forgotten, false if it does not exist
+     */
+    public static function forget(int $id): bool
+    {
+        return self::available() && Db::execute("DELETE FROM user_browser WHERE id = ?", "i", $id)->affected_rows > 0;
     }
 
     /**
@@ -169,7 +197,6 @@ final class Browser {
      */
     private static function available(): bool
     {
-        return self::$table ??= (int)(Db::queryOne("SELECT COUNT(*) AS n FROM information_schema.TABLES
-            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'user_browser'", "")['n'] ?? 0) > 0;
+        return Schema::hasTable('user_browser');
     }
 }

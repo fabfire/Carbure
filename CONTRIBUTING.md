@@ -2,7 +2,7 @@
 
 Thank you for your interest! Questions and ideas go to the
 [Discord server](https://discord.gg/QsxYw4Rx9D); bugs and feature requests to
-the [issues](https://github.com/ltoinel/Carbure/issues/new/choose); vulnerabilities are
+the [issues](https://github.com/carbure-org/Carbure/issues/new/choose); vulnerabilities are
 reported privately (see [SECURITY.md](SECURITY.md)).
 
 ## Workflow
@@ -70,4 +70,4 @@ node --test 'tests/portal/*.test.mjs'
 ```
 
 A change of the portal comes with its Playwright test (`tests/e2e/specs/`); a change of the
-schema with a migration in `sql/migrations/` (see [docs/developpement.md](docs/developpement.md)).
+schema with a migration in `sql/migrations/` (see [Développement](https://carbure.org/developpement/)).

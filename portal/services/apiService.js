@@ -39,8 +39,9 @@ export function responseError(status, text, fallback) {
 /**
  * Creates an API service instance
  * @param {string} baseUrl - Base URL for API endpoints
- * @param {string} authToken - JWT authentication token
- * @param {Function} onUnauthorized - Called when the API answers 401 (expired or invalid token)
+ * @param {boolean} authenticated - A session is open: the API keeps it in an HttpOnly cookie
+ *   (never readable by the portal), sent by the browser with every request to the API
+ * @param {Function} onUnauthorized - Called when the API answers 401 (session expired or closed)
  * @param {Function} onSetupRequired - Called when the API answers that Carbure is not
  *   installed (503 {setup: true}, e.g. reinstalled from scratch at the same address)
  * @param {Function} onChanges - Called with the versions of the data of each answer
@@ -48,7 +49,7 @@ export function responseError(status, text, fallback) {
  *   changesModule
  * @returns {Object} API service methods
  */
-export function createApiService(baseUrl, authToken = null, onUnauthorized = null, onSetupRequired = null, onChanges = null) {
+export function createApiService(baseUrl, authenticated = false, onUnauthorized = null, onSetupRequired = null, onChanges = null) {
     /**
      * fetch() that reports a session that cannot be used: expired (HTTP 401), or
      * Carbure not installed (HTTP 503 {setup: true})
@@ -57,8 +58,9 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
      * @returns {Promise<Response>}
      */
     async function authFetch(url, options) {
-        const response = await window.fetch(url, options);
-        if (!authToken) {
+        // The session cookie goes with the requests to the API (same origin as the portal)
+        const response = await window.fetch(url, { credentials: 'same-origin', ...options });
+        if (!authenticated) {
             return response;
         }
         const changes = response.headers?.get?.('X-Carbure-Changes');
@@ -85,19 +87,13 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
     };
     
     /**
-     * Creates headers with authentication
+     * Headers of the requests: the session is the cookie of the browser, never a header
      * @returns {Object} Headers object
      */
     function getHeaders() {
-        const headers = {
+        return {
             'Content-Type': 'application/json'
         };
-        
-        if (authToken) {
-            headers['Authorization'] = `Bearer ${authToken}`;
-        }
-        
-        return headers;
     }
     
     /**
@@ -230,12 +226,15 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
      * Reads a bank statement file and tells which transactions are new
      * @param {string} file - Content of the file, base64 encoded
      * @param {string} filename - Name of the file
+     * @param {number|null} [account=null] - Account the file would be imported on (id of GET /bank): a
+     *                                       transaction of another account is then not "known"; by
+     *                                       default the account number read in the file
      * @returns {Promise<Object>} {format, account, from, to, counts, rows}
      */
-    async function previewImport(file, filename) {
+    async function previewImport(file, filename, account = null) {
         return request(`${baseUrl}/transaction/import/preview`, {
             method: 'POST',
-            body: JSON.stringify({ file, filename })
+            body: JSON.stringify(account === null ? { file, filename } : { file, filename, account })
         }, 'Failed to read the file');
     }
 
@@ -442,6 +441,38 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
     }
 
     /**
+     * Fetches the alerts of the user on the balance of the followed accounts
+     * @returns {Promise<Array>} Array of {account (bankId), direction, threshold, triggered}
+     */
+    async function fetchBalanceAlerts() {
+        const data = await request(`${baseUrl}/bank/balance/alert`, {}, 'Failed to fetch the balance alerts');
+        return Array.isArray(data) ? data : [];
+    }
+
+    /**
+     * Sets an alert of the user on the balance of an account, replacing his previous one
+     * in that direction
+     * @param {string} account - bankId of the account (account_number@bank_name)
+     * @param {string} direction - below or above
+     * @param {number} threshold - Amount compared with the balance (negative: an overdraft)
+     * @returns {Promise<Object>} {account, direction, threshold, triggered}
+     */
+    async function setBalanceAlert(account, direction, threshold) {
+        return request(`${baseUrl}/bank/balance/alert`, { method: 'PUT', body: JSON.stringify({ account, direction, threshold }) }, 'Failed to save the balance alert');
+    }
+
+    /**
+     * Removes an alert of the user on the balance of an account
+     * @param {string} account - bankId of the account
+     * @param {string} direction - below or above
+     * @returns {Promise<void>}
+     */
+    async function deleteBalanceAlert(account, direction) {
+        const query = `account=${encodeURIComponent(account)}&direction=${encodeURIComponent(direction)}`;
+        await request(`${baseUrl}/bank/balance/alert?${query}`, { method: 'DELETE' }, 'Failed to remove the balance alert');
+    }
+
+    /**
      * Deletes an insight
      * @param {number} id - Insight ID
      * @returns {Promise<void>}
@@ -461,10 +492,19 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
     /**
      * Enables or disables the MCP server (administrators)
      * @param {boolean} enabled - New state
-     * @returns {Promise<Object>} {enabled}
+     * @returns {Promise<Object>} {enabled, url_token, url_token_last_used}
      */
     async function updateMcpSettings(enabled) {
         return request(`${baseUrl}/mcp/settings`, { method: 'PUT', body: JSON.stringify({ enabled }) }, 'Failed to change the MCP server state');
+    }
+
+    /**
+     * Allows or refuses the API token in the URL of the MCP server (administrators)
+     * @param {boolean} allowed - New state
+     * @returns {Promise<Object>} {enabled, url_token, url_token_last_used}
+     */
+    async function updateMcpUrlToken(allowed) {
+        return request(`${baseUrl}/mcp/settings`, { method: 'PUT', body: JSON.stringify({ url_token: allowed }) }, 'Failed to change the MCP server settings');
     }
 
     /**
@@ -1023,6 +1063,17 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
     }
 
     /**
+     * Edits the credentials of a connected bank (woob backend): every setting of its module,
+     * typed again, replaces those woob keeps; its name and followed accounts are kept
+     * @param {string} backend - Name of the bank in woob
+     * @param {Object} settings - Settings of its woob module: key => value
+     * @returns {Promise<Object>} {backend, accounts, two_factor}
+     */
+    async function updateBankCredentials(backend, settings) {
+        return request(`${baseUrl}/bank/backend/credentials`, { method: 'PUT', body: JSON.stringify({ backend, settings }) }, 'Failed to edit the bank credentials');
+    }
+
+    /**
      * Removes a bank connection (woob backend) with its followed accounts (transactions kept)
      * @param {string} backend - Name of the bank in woob
      * @returns {Promise<void>}
@@ -1201,70 +1252,81 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
     }
 
     /**
-     * Fetches the automatic categorization rules
-     * @returns {Promise<Array>} Array of {id, keyword, category, category_name, notify, amount (null: any amount)}
+     * Fetches the categorization rules, in the order in which they are tried
+     * @returns {Promise<Array>} Array of {id, position, category, category_name, notify, match (all, any),
+     *                           enabled, conditions [{field, operator, value}]}
      */
     async function fetchRules() {
-        const data = await request(`${baseUrl}/category/keyword`, {}, 'Failed to fetch rules');
+        const data = await request(`${baseUrl}/rule`, {}, 'Failed to fetch rules');
         return Array.isArray(data) ? data : [];
     }
 
     /**
-     * Creates an automatic categorization rule
-     * @param {string} keyword - Text to find in the labels
-     * @param {number} category - Category to set
-     * @param {boolean} notify - Notify the household when a new transaction matches
-     * @param {string|number|null} [amount] - Only the transactions of this amount, in absolute value (empty: any amount)
-     * @returns {Promise<Object>} Created rule
+     * Body of a rule sent to the API
+     * @param {Object} rule - {category, conditions, match, notify, enabled}
+     * @returns {Object}
      */
-    async function createRule(keyword, category, notify = false, amount = '') {
-        return request(`${baseUrl}/category/keyword`, {
-            method: 'POST',
-            body: JSON.stringify({ keyword, category: Number(category), notify: !!notify, amount: ruleAmount(amount) })
-        }, 'Failed to create rule');
+    function ruleBody(rule) {
+        return {
+            category: Number(rule.category),
+            conditions: rule.conditions,
+            match: rule.match === 'any' ? 'any' : 'all',
+            notify: !!rule.notify,
+            enabled: rule.enabled === undefined ? true : !!rule.enabled
+        };
     }
 
     /**
-     * Modifies an automatic categorization rule
+     * Creates a categorization rule, tried after the others
+     * @param {Object} rule - {category, conditions [{field, operator, value}], match (all, any), notify, enabled}
+     * @returns {Promise<Object>} The rule, with applied (transactions recategorized)
+     */
+    async function createRule(rule) {
+        return request(`${baseUrl}/rule`, { method: 'POST', body: JSON.stringify(ruleBody(rule)) }, 'Failed to create rule');
+    }
+
+    /**
+     * Modifies a categorization rule (its place is kept)
      * @param {number} id - Rule ID
-     * @param {string} keyword - Text to find in the labels
-     * @param {number} category - Category to set
-     * @param {boolean} notify - Notify the household when a new transaction matches
-     * @param {string|number|null} [amount] - Only the transactions of this amount, in absolute value (empty: any amount)
-     * @returns {Promise<Object>} The rule
+     * @param {Object} rule - {category, conditions, match, notify, enabled}
+     * @returns {Promise<Object>} The rule, with applied (transactions recategorized)
      */
-    async function updateRule(id, keyword, category, notify, amount = '') {
-        return request(`${baseUrl}/category/keyword`, {
-            method: 'PUT',
-            body: JSON.stringify({ id, keyword, category: Number(category), notify: !!notify, amount: ruleAmount(amount) })
-        }, 'Failed to modify the rule');
+    async function updateRule(id, rule) {
+        return request(`${baseUrl}/rule`, { method: 'PUT', body: JSON.stringify({ id: Number(id), ...ruleBody(rule) }) }, 'Failed to modify the rule');
     }
 
     /**
-     * Amount of a rule as sent to the API: '' for any amount (a PUT without amount keeps it)
-     * @param {string|number|null} amount - The amount typed ("10", "10,50"...)
-     * @returns {string} The amount, or ''
+     * Transactions matched by the conditions of a rule not saved, whatever the other rules
+     * @param {Array} conditions - [{field, operator, value}]
+     * @param {string} match - all or any
+     * @param {number|string} [category] - Category of the rule ('' for none)
+     * @returns {Promise<Object>} {matching, categorized, samples}
      */
-    function ruleAmount(amount) {
-        return amount === null || amount === undefined ? '' : String(amount).trim();
+    async function previewRule(conditions, match, category = '') {
+        const body = { conditions, match: match === 'any' ? 'any' : 'all' };
+        if (category !== '' && category !== null && category !== undefined) {
+            body.category = Number(category);
+        }
+        return request(`${baseUrl}/rule/count`, { method: 'POST', body: JSON.stringify(body) }, 'Failed to count the transactions');
     }
 
     /**
-     * Number of transactions whose label contains the keyword of a rule
-     * @param {number} id - Rule ID
-     * @returns {Promise<Object>} {matching, categorized}
+     * Changes the order of the rules
+     * @param {number[]} ids - Every rule id, in the new order
+     * @returns {Promise<Array>} The rules, in the new order
      */
-    async function countRule(id) {
-        return request(`${baseUrl}/category/keyword/count?id=${encodeURIComponent(id)}`, {}, 'Failed to count the transactions');
+    async function setRuleOrder(ids) {
+        const data = await request(`${baseUrl}/rule/order`, { method: 'PUT', body: JSON.stringify({ ids }) }, 'Failed to order the rules');
+        return Array.isArray(data) ? data : [];
     }
 
     /**
-     * Deletes an automatic categorization rule
+     * Deletes a categorization rule
      * @param {number} id - Rule ID
      * @returns {Promise<void>}
      */
     async function deleteRule(id) {
-        await request(`${baseUrl}/category/keyword?id=${encodeURIComponent(id)}`, { method: 'DELETE' }, 'Failed to delete rule');
+        await request(`${baseUrl}/rule?id=${encodeURIComponent(id)}`, { method: 'DELETE' }, 'Failed to delete rule');
     }
 
     /**
@@ -1273,7 +1335,7 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
      * @returns {Promise<{updated: number}>}
      */
     async function applyRules() {
-        return request(`${baseUrl}/category/keyword/apply`, { method: 'POST' }, 'Failed to apply rules');
+        return request(`${baseUrl}/rule/apply`, { method: 'POST' }, 'Failed to apply rules');
     }
 
     /**
@@ -1292,6 +1354,31 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
     async function updateRuleSettings(keepCategorized) {
         return request(`${baseUrl}/category/keyword/settings`,
             { method: 'PUT', body: JSON.stringify({ keep_categorized: keepCategorized }) }, 'Failed to change the rule settings');
+    }
+
+    /**
+     * State of the lab options (administrators); ScamPrint is downloaded again when it is a day old
+     * @returns {Promise<{scamprint: Object}>} scamprint: enabled, source, version, updated_at, entries, checked_at, error
+     */
+    async function fetchLab() {
+        return request(`${baseUrl}/lab`, {}, 'Failed to read the lab options');
+    }
+
+    /**
+     * Turns lab options on or off (administrators): only the ones given change
+     * @param {{scamprint: boolean}} options - The options
+     * @returns {Promise<{scamprint: Object}>} The state, as fetchLab()
+     */
+    async function updateLab(options) {
+        return request(`${baseUrl}/lab`, { method: 'PUT', body: JSON.stringify(options) }, 'Failed to change the lab options');
+    }
+
+    /**
+     * Where to report a fraud and the page of ScamPrint, for a flagged transaction
+     * @returns {Promise<{enabled: boolean, source: string, resources: Array<{name: string, usage: string, url: string}>}>}
+     */
+    async function fetchScamprintInfo() {
+        return request(`${baseUrl}/lab/scamprint`, {}, 'Failed to read the ScamPrint details');
     }
 
     /**
@@ -1328,6 +1415,28 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
      */
     async function deleteBrowser(id) {
         await request(`${baseUrl}/user/browser?id=${encodeURIComponent(id)}`, { method: 'DELETE' }, 'Failed to remove the browser');
+    }
+
+    /**
+     * Every device of the platform (administrators): mobile app installations and web
+     * browsers of every user, the last used first
+     * @returns {Promise<Array>} [{kind, id, user_id, username, name, platform, model, os_version,
+     *                           app_version, push, created_at, last_login}]
+     */
+    async function fetchAllDevices() {
+        const data = await request(`${baseUrl}/device/all`, {}, 'Failed to fetch the devices');
+        return Array.isArray(data) ? data : [];
+    }
+
+    /**
+     * Removes a device of any user (administrators); its session is not closed
+     * @param {string} kind - mobile or browser
+     * @param {number} id - Device ID
+     * @returns {Promise<void>}
+     */
+    async function deleteAnyDevice(kind, id) {
+        const params = new URLSearchParams({ id: String(id), kind });
+        await request(`${baseUrl}/device/all?${params}`, { method: 'DELETE' }, 'Failed to remove the device');
     }
 
     /**
@@ -1389,6 +1498,27 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
      */
     async function resetUserMfa(id) {
         await request(`${baseUrl}/user/mfa/reset`, { method: 'POST', body: JSON.stringify({ id }) }, 'Failed to reset the two-factor authentication');
+    }
+
+    /**
+     * Signs out this browser: the API removes the session cookie (also when the session
+     * has already expired)
+     * @returns {Promise<void>}
+     */
+    async function logout() {
+        await window.fetch(`${baseUrl}/user/logout`, { method: 'POST', credentials: 'same-origin', headers: getHeaders() });
+    }
+
+    /**
+     * Closes every session of a user ("sign out everywhere"): the tokens issued so far are refused
+     * @param {number} [id] - User (administrators only for another user); the caller by default
+     * @returns {Promise<{revoked: boolean, session?: {cookie: boolean}}>} session: the caller
+     *   stays signed in (new session cookie), when the sessions closed are his own
+     * @throws {Error} If request fails
+     */
+    async function signOutEverywhere(id = null) {
+        const query = id === null ? '' : `?id=${encodeURIComponent(id)}`;
+        return request(`${baseUrl}/user/sessions${query}`, { method: 'DELETE' }, 'Failed to close the sessions');
     }
 
     /**
@@ -1508,14 +1638,16 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
      * @param {string} email - Email
      * @param {string} firstname - First name (optional)
      * @param {string} lastname - Last name (optional)
+     * @param {string} role - admin, member or viewer (read-only); member when not given
      * @returns {Promise<Object>} Created user object
      * @throws {Error} If request fails
      */
-    async function createUser(username, password, email, firstname, lastname, isAdmin = false) {
-        return request(`${baseUrl}/user`, {
-            method: 'POST',
-            body: JSON.stringify({ username, password, email, firstname, lastname, is_admin: !!isAdmin })
-        }, 'Failed to create user');
+    async function createUser(username, password, email, firstname, lastname, role = null) {
+        const body = { username, password, email, firstname, lastname };
+        if (role) {
+            body.role = role;
+        }
+        return request(`${baseUrl}/user`, { method: 'POST', body: JSON.stringify(body) }, 'Failed to create user');
     }
 
     /**
@@ -1537,13 +1669,13 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
      * @param {string} password - New password (optional)
      * @param {string} language - Interface language (optional, 'fr' or 'en')
      * @param {number|string} alertThreshold - Large expense alert threshold (optional, '' disables)
-     * @param {boolean} isAdmin - Administrator profile (optional, administrators only)
      * @param {string} theme - Display theme (optional, 'system', 'light' or 'dark')
+     * @param {string} role - admin, member or viewer (optional, administrators only)
+     * @param {string} currentPassword - Current password of the caller (own password or email changed)
      * @returns {Promise<Object>} Updated user object
      * @throws {Error} If request fails
      */
-    async function updateUser(userId, email, firstname, lastname, password, language, alertThreshold, isAdmin, theme) {
-        const url = `${baseUrl}/user?id=${userId}`;
+    async function updateUser(userId, email, firstname, lastname, password, language, alertThreshold, theme, role = null, currentPassword = null) {
         const body = { email, firstname, lastname };
 
         // Display theme of the portal (system, light, dark): sent only by the profile
@@ -1551,8 +1683,9 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
             body.theme = theme;
         }
 
-        if (isAdmin !== undefined && isAdmin !== null) {
-            body.is_admin = !!isAdmin;
+        // admin, member or viewer (read-only): administrators only
+        if (role) {
+            body.role = role;
         }
 
         if (language) {
@@ -1566,6 +1699,11 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
         // Only include password if provided
         if (password && password.trim() !== '') {
             body.password = password;
+        }
+
+        // Asked by the API from a user who changes their own password or email
+        if (currentPassword) {
+            body.current_password = currentPassword;
         }
 
         return request(`${baseUrl}/user?id=${encodeURIComponent(userId)}`, { method: 'PUT', body: JSON.stringify(body) }, 'Failed to update user');
@@ -1674,6 +1812,7 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
         unlockUser,
         fetchMcpSettings,
         updateMcpSettings,
+        updateMcpUrlToken,
         fetchSchemaStatus,
         fetchRelease,
         migrateSchema,
@@ -1689,6 +1828,9 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
         fetchInsightAlerts,
         setInsightAlert,
         deleteInsightAlert,
+        fetchBalanceAlerts,
+        setBalanceAlert,
+        deleteBalanceAlert,
         saveInsight,
         deleteInsight,
         checkInsight,
@@ -1705,6 +1847,7 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
         fetchBankModuleFields,
         createBankBackend,
         renameBankBackend,
+        updateBankCredentials,
         deleteBankBackend,
         syncBanks,
         fetchWoobStatus,
@@ -1733,10 +1876,14 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
         fetchRules,
         createRule,
         updateRule,
-        countRule,
+        previewRule,
+        setRuleOrder,
         deleteRule,
         applyRules,
         fetchRuleSettings,
+        fetchLab,
+        updateLab,
+        fetchScamprintInfo,
         updateRuleSettings,
         fetchTrends,
         fetchTrendSeries,
@@ -1746,6 +1893,8 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
         deleteDevice,
         fetchBrowsers,
         deleteBrowser,
+        fetchAllDevices,
+        deleteAnyDevice,
         fetchDeviceLink,
         fetchMfa,
         setupMfa,
@@ -1760,6 +1909,8 @@ export function createApiService(baseUrl, authToken = null, onUnauthorized = nul
         previewImport,
         importTransactions,
         createUser,
+        logout,
+        signOutEverywhere,
         updateUser,
         updateUserTheme,
         deleteUser,

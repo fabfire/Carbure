@@ -1,8 +1,10 @@
 <?php
 
 use Carbure\Lib\ApiError;
+use Carbure\Lib\Config;
 use Carbure\Lib\Db;
 use Carbure\Lib\Jwt;
+use Carbure\Lib\Schema;
 use Carbure\Resources\Device;
 use Carbure\Resources\User;
 
@@ -151,9 +153,10 @@ class UserTest extends DatabaseTestCase
 
     public function testMeDeletedUser()
     {
+        // The session of a user who no longer exists is closed
         $this->loginAs(99);
         $this->expectException(Error::class);
-        $this->expectExceptionCode(404);
+        $this->expectExceptionCode(401);
         User::me();
     }
 
@@ -175,10 +178,10 @@ class UserTest extends DatabaseTestCase
     public function testCreate()
     {
         $this->loginAs(self::ADMIN);
-        $user = User::create('new', 'newpass', 'new@example.com', 'New');
+        $user = User::create('new', 'newpassword', 'new@example.com', 'New');
 
         $this->assertSame('new', $user['username']);
-        $this->assertSame($user['id'], User::login('new', 'newpass')['sub']);
+        $this->assertSame($user['id'], User::login('new', 'newpassword')['sub']);
     }
 
     public function testCreateDuplicateUsername()
@@ -255,12 +258,94 @@ class UserTest extends DatabaseTestCase
     public function testUpdateOwnProfile()
     {
         $this->loginAs(self::USER);
-        $user = User::update(self::USER, 'ugo@example.com', 'Hugo', 'Utilisateur', 'newpass', 'fr');
+        $user = User::update(self::USER, 'ugo@example.com', 'Hugo', 'Utilisateur', 'newpassword', 'fr', current_password: 'userpass');
 
         $this->assertSame('ugo@example.com', $user['email']);
         $this->assertSame('Hugo', $user['firstname']);
         $this->assertSame('fr', $user['language']);
-        User::login('user', 'newpass');
+        User::login('user', 'newpassword');
+    }
+
+    public function testOwnPasswordOrEmailNeedsTheCurrentPassword()
+    {
+        $this->loginAs(self::USER);
+        $email = User::me()['email'];
+
+        // Missing: neither the password nor the email is changed
+        foreach ([['password' => 'newpassword'], ['email' => 'other@example.com']] as $change) {
+            try {
+                User::update(self::USER, ...$change);
+                $this->fail('The current password is required');
+            } catch (ApiError $e) {
+                $this->assertSame(400, $e->getCode());
+                $this->assertSame('current_password_required', $e->getErrorCode());
+            }
+        }
+        $this->assertSame($email, User::me()['email']);
+
+        // Wrong: refused, and counted as a failed login
+        try {
+            User::update(self::USER, password: 'newpassword', current_password: 'wrong');
+            $this->fail('The current password is wrong');
+        } catch (ApiError $e) {
+            $this->assertSame(403, $e->getCode());
+            $this->assertSame('current_password_invalid', $e->getErrorCode());
+        }
+        $this->assertSame(1, (int)Db::queryOne("SELECT failed_logins FROM users WHERE id = ?", "i", self::USER)['failed_logins']);
+        User::login('user', 'userpass');
+
+        // The other fields, and the same email sent again by the portal, do not need it
+        $this->assertSame('Ugo', User::update(self::USER, $email, 'Ugo', password: '')['firstname']);
+
+        // Given: the email is changed
+        $this->assertSame('other@example.com', User::update(self::USER, 'other@example.com', current_password: 'userpass')['email']);
+    }
+
+    public function testTooManyWrongCurrentPasswordsLockTheAccount()
+    {
+        $this->loginAs(self::USER);
+        for ($i = 1; $i < User::MAX_FAILED_LOGINS; $i++) {
+            try {
+                User::update(self::USER, password: 'newpassword', current_password: 'wrong');
+            } catch (ApiError $e) {
+                $this->assertSame('current_password_invalid', $e->getErrorCode());
+            }
+        }
+        try {
+            User::update(self::USER, password: 'newpassword', current_password: 'wrong');
+            $this->fail('The account is locked');
+        } catch (ApiError $e) {
+            $this->assertSame(423, $e->getCode());
+        }
+        // Locked: even the right password is refused
+        $this->expectExceptionCode(423);
+        User::update(self::USER, password: 'newpassword', current_password: 'userpass');
+    }
+
+    public function testAnAdministratorChangesAnotherUserWithoutAnyCurrentPassword()
+    {
+        $this->loginAs(self::ADMIN);
+        $user = User::update(self::USER, 'reset@example.com', password: 'reset-by-admin');
+
+        $this->assertSame('reset@example.com', $user['email']);
+        User::login('user', 'reset-by-admin');
+    }
+
+    public function testAPasswordHasEightCharactersAtLeast()
+    {
+        $this->loginAs(self::ADMIN);
+        foreach ([fn() => User::create('short', '1234567', 'short@example.com'), fn() => User::update(self::USER, password: '1234567')] as $call) {
+            try {
+                $call();
+                $this->fail('The password is too short');
+            } catch (ApiError $e) {
+                $this->assertSame(400, $e->getCode());
+                $this->assertSame('password_too_short', $e->getErrorCode());
+                $this->assertSame(['min' => 8], $e->getParams());
+            }
+        }
+        $this->assertNull(Db::queryOne("SELECT id FROM users WHERE username = 'short'", ""));
+        User::create('short', '12345678', 'short@example.com');
     }
 
     public function testTheme()
@@ -313,7 +398,7 @@ class UserTest extends DatabaseTestCase
      */
     private function resetThemeColumnCache(): void
     {
-        (new ReflectionProperty(User::class, 'themeColumn'))->setValue(null, null);
+        Schema::forget();
     }
 
     public function testAlertThreshold()
@@ -369,9 +454,9 @@ class UserTest extends DatabaseTestCase
 
         // Demote then promote a user
         User::update($created['id'], null, null, null, null, null, null, false);
-        $this->assertEquals(0, Db::queryOne("SELECT is_admin FROM users WHERE id = ?", "i", $created['id'])['is_admin']);
+        $this->assertSame('member', Db::queryOne("SELECT role FROM users WHERE id = ?", "i", $created['id'])['role']);
         User::update(self::USER, null, null, null, null, null, null, true);
-        $this->assertEquals(1, Db::queryOne("SELECT is_admin FROM users WHERE id = ?", "i", self::USER)['is_admin']);
+        $this->assertSame('admin', Db::queryOne("SELECT role FROM users WHERE id = ?", "i", self::USER)['role']);
     }
 
     public function testLastAdministratorKeepsTheRole()
@@ -409,5 +494,78 @@ class UserTest extends DatabaseTestCase
         $this->loginAs(self::ADMIN);
         $this->expectException(Error::class);
         User::update(99, 'x@example.com');
+    }
+
+    public function testCreateWritesTheRoleWithTheUser()
+    {
+        // #568: one statement, the role never left to its default
+        $this->loginAs(self::ADMIN);
+        $created = User::create('paul', 'password123', 'paul@example.org', role: 'viewer');
+        $this->assertSame(['viewer', 0], [$created['role'], $created['is_admin']]);
+        $this->assertSame('viewer', Db::queryOne("SELECT role FROM users WHERE id = ?", "i", $created['id'])['role']);
+    }
+
+    /**
+     * A second connection to the database: another request, at the same time.
+     */
+    private function otherRequest(): mysqli
+    {
+        $port = Config::has('db_port') ? (int)Config::get('db_port') : 3306;
+        return new mysqli(Config::get('db_hostname'), Config::get('db_username'), Config::get('db_password'), Config::get('db_name'), $port);
+    }
+
+    /**
+     * Run a change of the administrator while the user, administrator too, is demoted or
+     * deleted by another request not committed yet: the change waits for it (here until a
+     * lock wait timeout of 1 s) instead of counting the user as an administrator, then is
+     * refused once it is committed.
+     *
+     * @param string   $other  The statement of the other request
+     * @param callable $change The change of this request
+     * @param array    $error  [HTTP status, error code] of the refusal
+     */
+    private function assertRefusedAfter(string $other, callable $change, array $error): void
+    {
+        Db::execute("UPDATE users SET role = 'admin' WHERE id = ?", "i", self::USER);
+        $concurrent = $this->otherRequest();
+        $concurrent->begin_transaction();
+        $concurrent->query($other);
+        Db::query("SET SESSION innodb_lock_wait_timeout = 1");
+        try {
+            try {
+                $change();
+                $this->fail('Not held by the change of the other request');
+            } catch (Throwable $e) {
+                $this->assertNotInstanceOf(ApiError::class, $e);
+            }
+            $concurrent->commit();
+            try {
+                $change();
+                $this->fail('No administrator left');
+            } catch (ApiError $e) {
+                $this->assertSame($error, [$e->getCode(), $e->getErrorCode()]);
+            }
+            $this->assertSame('admin', Db::queryOne("SELECT role FROM users WHERE id = ?", "i", self::ADMIN)['role']);
+        } finally {
+            Db::query("SET SESSION innodb_lock_wait_timeout = DEFAULT");
+            $concurrent->close();
+        }
+    }
+
+    public function testTwoAdministratorsDemotedAtTheSameTimeKeepOne()
+    {
+        // #568: the administrator gives up his role while another request demotes the user
+        $this->loginAs(self::ADMIN);
+        $this->assertRefusedAfter("UPDATE users SET role = 'member' WHERE id = " . self::USER,
+            fn() => User::update(self::ADMIN, role: 'member'), [409, 'admin_required']);
+    }
+
+    public function testTwoAdministratorsDeletingEachOtherKeepOne()
+    {
+        // The administrator owns no transaction: only the last administrator check refuses
+        Db::execute("UPDATE bank_transaction SET user = ?", "i", self::LEGACY);
+        $this->loginAs(self::USER);
+        $this->assertRefusedAfter("DELETE FROM users WHERE id = " . self::USER, fn() => User::delete(self::ADMIN), [409, 'admin_required']);
+        $this->assertNotNull(Db::queryOne("SELECT id FROM users WHERE id = ?", "i", self::ADMIN));
     }
 }

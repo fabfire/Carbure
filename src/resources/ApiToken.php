@@ -59,7 +59,7 @@ final class ApiToken {
      * @return array{id: int|string, name: string, token: string, token_hint: string, expires_at: string|null} The token: id, name, token (shown only this time), token_hint, expires_at
      * @throws Error If the name or the lifetime is invalid or the user has too many tokens
      */
-    #[ApiRoute('/token', method: 'POST', changes: [])]
+    #[ApiRoute('/token', method: 'POST', changes: [], self: true)]
     public static function create(?string $name, int|string|null $days = null): array
     {
         $days = $days === null || $days === '' || (int)$days === 0 ? null : (int)$days;
@@ -93,7 +93,7 @@ final class ApiToken {
      * @return bool True if deleted
      * @throws Error If the token does not exist or belongs to another user
      */
-    #[ApiRoute('/token', method: 'DELETE', changes: [])]
+    #[ApiRoute('/token', method: 'DELETE', changes: [], self: true)]
     public static function delete(int $id): bool
     {
         $stmt = Db::execute("DELETE FROM api_tokens WHERE id = ? AND user_id = ?", "ii", $id, Jwt::getUserIdFromToken());
@@ -106,10 +106,12 @@ final class ApiToken {
     /**
      * Find the user of an API token and record its use.
      *
-     * @param string $token The token
+     * @param string $token  The token
+     * @param bool   $record Record its use (last_used_at); false for a token that is
+     *                       refused anyway (given in the URL while it is disabled)
      * @return int|null The user id, or null if the token is unknown or expired
      */
-    public static function authenticate(string $token): ?int
+    public static function authenticate(string $token, bool $record = true): ?int
     {
         if (!str_starts_with($token, self::PREFIX)) {
             return null;
@@ -119,7 +121,9 @@ final class ApiToken {
         if (!$row) {
             return null;
         }
-        Db::execute("UPDATE api_tokens SET last_used_at = NOW() WHERE id = ?", "i", $row['id']);
+        if ($record) {
+            Db::execute("UPDATE api_tokens SET last_used_at = NOW() WHERE id = ?", "i", $row['id']);
+        }
         return (int)$row['user_id'];
     }
 }

@@ -23,6 +23,9 @@
     /* Darkened for the contrast of a text on white or --warning-light (WCAG AA: 5.6:1) */
     --warning-color: #bf360c;
     --warning-light: #fff3e0;
+    /* Small overrun of a budget: a real orange, told apart from the red of --error-color
+       (--warning-color is too close to it); 3:1 at least on --surface, never a text alone */
+    --budget-warn: #d97706;
     --text-primary: #1e293b;
     --text-secondary: #64748b;
     --text-disabled: #cbd5e1;
@@ -79,6 +82,7 @@
     --info-light: #172a46;
     --warning-color: #fb923c;
     --warning-light: #3b2414;
+    --budget-warn: #fbbf24;
     --text-primary: #e2e8f0;
     --text-secondary: #a5b4c8;
     --text-disabled: #475569;
@@ -933,6 +937,11 @@ button .material-icons {
 .transaction-search .material-icons {
     font-size: 20px;
     color: var(--text-secondary);
+    transition: color var(--transition-fast);
+}
+
+.transaction-search:focus-within > .material-icons {
+    color: var(--primary-color);
 }
 
 .transaction-search input {
@@ -944,6 +953,11 @@ button .material-icons {
     color: var(--text-primary);
     width: 200px;
     max-width: 50vw;
+}
+
+/* The bar shows the focus (:focus-within): no second outline around the text (#672) */
+.transaction-search input:focus-visible {
+    outline: none;
 }
 
 .transaction-search-clear {
@@ -966,16 +980,24 @@ button .material-icons {
     gap: 10px;
     min-height: 56px;
     margin-bottom: 16px;
-    padding: 6px 8px 6px 20px;
-    border: 2px solid transparent;
+    padding: 7px 9px 7px 21px;
+    border: 1px solid transparent;
     border-radius: 999px;
     box-shadow: var(--shadow-2);
     transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
 }
 
+/* Focus (#672): a thin border of the accent (3:1 on the surface) with a soft halo, like
+   the search of the category picker, instead of a thick red ring */
 .transaction-search.transaction-search-main:focus-within {
     border-color: var(--primary-color);
-    box-shadow: var(--shadow-3);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--primary-color) 18%, transparent), var(--shadow-3);
+}
+
+/* The bar has its own clear button: not the native one of the browser */
+.transaction-search-main input::-webkit-search-cancel-button {
+    appearance: none;
+    display: none;
 }
 
 .transaction-search-main > .material-icons {
@@ -1024,6 +1046,86 @@ button .material-icons {
 /* Bar of the recurring transactions of the month, like the selection one (#413, #465):
    folded, their number; unfolded, what was received, their net total, the filter and
    the calendar */
+/* Balance of the synchronized accounts, above the transactions (#652): compact cards,
+   the name and its short update date on the left, the balance on the right */
+.account-balances {
+    margin-bottom: 20px;
+    padding: 14px 20px 16px;
+    background: var(--surface);
+    border-radius: var(--border-radius-xl);
+    box-shadow: var(--shadow-2);
+}
+
+.account-balances-title {
+    margin: 0 0 10px;
+    font-size: 0.9375rem;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.account-balances-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.account-balance {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+        "name amount"
+        "date amount";
+    align-content: center;
+    align-items: center;
+    column-gap: 12px;
+    min-width: 0;
+    padding: 8px 12px;
+    background: var(--background);
+    border: 1px solid var(--divider);
+    border-radius: var(--border-radius-lg);
+}
+
+.account-balance-total {
+    grid-template-areas: "name amount";
+    border-color: var(--primary-color);
+}
+
+.account-balance-name {
+    grid-area: name;
+    overflow: hidden;
+    font-size: 0.875rem;
+    font-weight: 500;
+    color: var(--text-primary);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.account-balance-amount {
+    grid-area: amount;
+    font-size: 1.0625rem;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.account-balance-amount.positive {
+    color: var(--success-color);
+}
+
+.account-balance-amount.negative {
+    color: var(--error-color);
+}
+
+.account-balance-date {
+    grid-area: date;
+    font-size: 0.75rem;
+    font-weight: 400;
+    line-height: 1.3;
+    color: var(--text-secondary);
+}
+
 .recurring-bar {
     display: flex;
     flex-wrap: wrap;
@@ -1150,6 +1252,10 @@ button .material-icons {
         padding: 10px 12px;
     }
 
+    .account-balances {
+        padding: 12px 16px 14px;
+    }
+
     .recurring-bar-details {
         padding-left: 0;
     }
@@ -1177,7 +1283,7 @@ button .material-icons {
     .transaction-search.transaction-search-main {
         min-height: 48px;
         margin-bottom: 8px;
-        padding: 2px 4px 2px 14px;
+        padding: 3px 5px 3px 15px;
     }
 }
 
@@ -2837,6 +2943,299 @@ button .material-icons {
     font-size: 14px;
 }
 
+/* Label reported in ScamPrint (lab option) */
+.scam-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    margin-left: 8px;
+    padding: 1px 8px 1px 4px;
+    border-radius: 999px;
+    background: var(--background);
+    color: var(--error-color);
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.scam-badge .material-icons {
+    font-size: 14px;
+}
+
+.scam-detail {
+    margin: 0 0 16px;
+    padding: 12px 16px;
+    border: 1px solid var(--error-color);
+    border-radius: 8px;
+}
+
+.scam-detail .detail-section-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--error-color);
+}
+
+.scam-detail-intro,
+.scam-detail-source {
+    color: var(--text-secondary);
+    font-size: 13px;
+}
+
+.scam-detail-advice {
+    font-weight: 500;
+}
+
+.scam-detail-subtitle {
+    margin: 12px 0 4px;
+    font-size: 13px;
+}
+
+.scam-detail-links {
+    margin: 0;
+    padding-left: 18px;
+    font-size: 13px;
+    overflow-wrap: anywhere;
+}
+
+/* Lab: one card per experimental option */
+.panel-header.lab-header {
+    flex-direction: row;
+    justify-content: flex-start;
+    align-items: flex-start;
+    gap: 14px;
+}
+
+.lab-header-icon,
+.lab-option-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    border-radius: 50%;
+}
+
+.lab-header-icon {
+    width: 44px;
+    height: 44px;
+    font-size: 24px;
+    color: var(--info-color);
+    background: var(--info-light);
+}
+
+.lab-option {
+    --tone: var(--text-secondary);
+    margin-top: 8px;
+    padding: 20px;
+    border: 1px solid var(--divider);
+    border-radius: var(--border-radius-lg);
+    background: var(--surface);
+    transition: border-color var(--transition-normal), box-shadow var(--transition-normal);
+}
+
+.lab-option.lab-option-on {
+    --tone: var(--success-color);
+    border-color: color-mix(in srgb, var(--tone) 45%, var(--divider));
+    box-shadow: 0 2px 10px color-mix(in srgb, var(--tone) 12%, transparent);
+}
+
+.lab-option-header {
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+}
+
+.lab-option-icon {
+    width: 40px;
+    height: 40px;
+    font-size: 22px;
+    color: var(--error-color);
+    background: var(--error-light);
+}
+
+.lab-option-heading {
+    min-width: 0;
+}
+
+.lab-option-heading .rules-help {
+    margin: 4px 0 8px;
+}
+
+.lab-option-title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    margin: 0;
+    font-size: 16px;
+}
+
+.lab-option-state {
+    padding: 2px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    /* The tone darkened: readable on its tinted background (4.5:1) */
+    color: color-mix(in srgb, var(--tone) 80%, var(--text-primary));
+    background: color-mix(in srgb, var(--tone) 12%, var(--surface));
+    border: 1px solid color-mix(in srgb, var(--tone) 30%, transparent);
+}
+
+.lab-option-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 14px;
+    font-weight: 500;
+}
+
+.lab-option-link .material-icons {
+    font-size: 16px;
+}
+
+.lab-option-switch {
+    margin: 16px 0 0;
+    padding: 12px 16px;
+    border-radius: var(--border-radius-md);
+    background: var(--background);
+}
+
+.lab-stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+    gap: 12px;
+    margin: 16px 0 0;
+}
+
+.lab-stat {
+    padding: 12px 16px;
+    border-radius: var(--border-radius-md);
+    background: color-mix(in srgb, var(--info-color) 6%, var(--surface));
+    border: 1px solid color-mix(in srgb, var(--info-color) 16%, transparent);
+}
+
+.lab-stat dt {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    /* Darker than --text-secondary: the tile has a tinted background (4.5:1) */
+    color: color-mix(in srgb, var(--text-secondary) 60%, var(--text-primary));
+}
+
+.lab-stat dt .material-icons {
+    font-size: 16px;
+}
+
+.lab-stat dd {
+    margin: 4px 0 0;
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+}
+
+.lab-error {
+    margin-top: 12px;
+}
+
+@media (max-width: 600px) {
+    .lab-option {
+        padding: 14px;
+    }
+
+    .lab-option-icon {
+        display: none;
+    }
+
+    .lab-preview .lab-preview-frame {
+        padding: 0;
+        border: 0;
+        background: none;
+    }
+
+    .lab-stats {
+        gap: 8px;
+    }
+
+    .lab-stat {
+        padding: 10px 12px;
+    }
+
+    .lab-stat dd {
+        font-size: 15px;
+    }
+}
+
+/* Preview of the alert of a flagged transaction: a made-up example */
+.lab-preview {
+    margin: 24px 0 0;
+    padding-top: 20px;
+    border-top: 1px solid var(--divider);
+}
+
+.lab-preview-title {
+    margin: 0 0 4px;
+    font-size: 15px;
+}
+
+.lab-preview-frame {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
+    align-items: start;
+    gap: 8px 20px;
+    margin-top: 8px;
+    padding: 12px 16px;
+    border: 1px dashed var(--divider);
+    border-radius: 8px;
+    background: var(--background);
+    pointer-events: none;
+    user-select: none;
+}
+
+.lab-preview-step {
+    margin: 4px 0 8px;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.lab-preview-item {
+    margin-bottom: 16px;
+    padding: 8px 16px;
+    border-bottom: 0;
+    border-radius: 8px;
+    background: var(--surface);
+}
+
+.lab-preview-detail {
+    margin-bottom: 0;
+    background: var(--surface);
+}
+
+.lab-preview-detail .detail-section-title {
+    margin: 0 0 4px;
+    font-size: 14px;
+}
+
+.lab-preview-detail .scam-detail-advice {
+    margin: 8px 0;
+    font-size: 14px;
+}
+
+.lab-preview-detail .scam-detail-list {
+    font-size: 14px;
+}
+
+.lab-preview-detail h6.scam-detail-subtitle {
+    font-weight: 600;
+}
+
 .transaction-item.transaction-split-part {
     padding-left: 56px;
     border-top: 1px dashed var(--divider);
@@ -2847,7 +3246,8 @@ button .material-icons {
         padding-left: 32px;
     }
 
-    .transaction-date .split-badge {
+    .transaction-date .split-badge,
+    .transaction-date .scam-badge {
         margin-left: 0;
     }
 }
@@ -3198,8 +3598,8 @@ button .material-icons {
     transition: width var(--transition-slow);
 }
 
-.budget-meter.near .budget-meter-fill {
-    background: var(--warning-color);
+.budget-meter.warn .budget-meter-fill {
+    background: var(--budget-warn);
 }
 
 .budget-meter.over .budget-meter-fill {
@@ -3247,8 +3647,8 @@ button .material-icons {
     outline: none;
 }
 
-.budget-card.status-near {
-    border-top-color: var(--warning-color);
+.budget-card.status-warn {
+    border-top-color: var(--budget-warn);
 }
 
 .budget-card.status-over {
@@ -3467,22 +3867,132 @@ button .material-icons {
     transform: none;
 }
 
-/* Custom range of months */
+/* Custom range of months: a soft panel with a month and a year per bound */
 .trends-range {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-    margin: 8px 0;
+    align-items: flex-end;
+    gap: 12px 16px;
+    margin: 4px 0 20px;
+    padding: 14px 16px;
+    border: 1px solid var(--divider);
+    border-radius: var(--border-radius-xl);
+    background: var(--background);
 }
 
-.trends-range label {
+.trends-range-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.trends-range-caption {
+    font-size: 12px;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
     color: var(--text-secondary);
-    font-size: 14px;
 }
 
-.trends-range input {
-    width: auto;
+.trends-range-selects {
+    display: flex;
+    gap: 6px;
+}
+
+.trends-range select {
+    padding: 8px 12px;
+    border: 1px solid var(--divider);
+    border-radius: 20px;
+    background: var(--surface);
+    font-size: 14px;
+    font-family: 'Roboto', sans-serif;
+    color: var(--text-primary);
+    cursor: pointer;
+    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.trends-range select:hover {
+    border-color: var(--text-secondary);
+}
+
+.trends-range select:focus-visible {
+    border-color: var(--primary-color);
+    box-shadow: 0 0 0 3px rgba(239, 72, 96, 0.18);
+    outline: none;
+}
+
+.trends-range-month {
+    min-width: 128px;
+}
+
+.trends-range-arrow {
+    align-self: flex-end;
+    padding-bottom: 8px;
+    font-size: 20px;
+    color: var(--text-secondary);
+}
+
+.trends-range-footer {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-left: auto;
+}
+
+.trends-range-length {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    white-space: nowrap;
+}
+
+.trends-range-length .material-icons {
+    font-size: 18px;
+}
+
+.trends-range-length.invalid {
+    color: var(--error-color);
+}
+
+.trends-range button.trends-range-apply {
+    padding: 8px 18px;
+    border-radius: 20px;
+    font-size: 14px;
+    box-shadow: none;
+}
+
+.trends-range button.trends-range-apply:hover {
+    transform: none;
+    box-shadow: var(--shadow-1);
+}
+
+.trends-range-apply .material-icons {
+    font-size: 18px;
+}
+
+/* Narrow screens: one bound per line, the fields over the whole width */
+@media (max-width: 600px) {
+    .trends-range {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .trends-range-selects select {
+        flex: 1;
+        min-width: 0;
+    }
+
+    .trends-range-arrow {
+        display: none;
+    }
+
+    .trends-range-footer {
+        justify-content: space-between;
+        margin-left: 0;
+    }
 }
 
 .trends-stats {
@@ -3606,14 +4116,43 @@ button .material-icons {
     margin-left: auto;
 }
 
+/* Table button of a chart: on the right of the head, after the legend */
+.trends-chart-head > .trends-legend {
+    margin-left: auto;
+}
+
+.trends-chart-head > .trends-legend + .trend-chart-actions {
+    margin-left: 0;
+}
+
+.trends-chart-head > .trend-table-button {
+    flex-shrink: 0;
+}
+
+/* Modal of the data of a chart: wide enough for the categories, scrolled inside */
+.modal.modal-trend-table {
+    max-width: 880px;
+}
+
+.modal-trend-table .trends-table-wrapper {
+    margin-top: 0;
+    max-height: 60vh;
+    overflow: auto;
+}
+
+.modal-trend-table .trends-table thead th {
+    position: sticky;
+    top: 0;
+    background: var(--surface);
+}
+
 .trend-chart-add {
     display: flex;
     justify-content: center;
     margin: 8px 0 16px;
 }
 
-.trend-chart-add button,
-.trends-range button {
+.trend-chart-add button {
     display: inline-flex;
     align-items: center;
     gap: 6px;
@@ -3663,12 +4202,6 @@ button .material-icons {
     padding-top: 6px;
     border-top: 1px solid var(--divider);
     font-weight: 600;
-}
-
-.trends-table-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
 }
 
 .trends-table-wrapper {
@@ -3737,102 +4270,6 @@ button .material-icons {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-}
-
-.rules-form {
-    display: grid;
-    grid-template-columns: 2fr 2fr auto;
-    gap: 12px;
-}
-
-.rules-form input,
-.rules-form select {
-    width: 100%;
-    padding: 12px 14px;
-    border: 1px solid var(--divider);
-    border-radius: var(--border-radius-md);
-    font-size: 14px;
-    font-family: 'Roboto', sans-serif;
-    background: var(--surface);
-}
-
-.rules-form input:focus,
-.rules-form select:focus {
-    outline: none;
-    border-color: var(--primary-color);
-}
-
-.rules-form button {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-}
-
-.rules-groups {
-    display: flex;
-    flex-direction: column;
-}
-
-.rules-group {
-    display: grid;
-    grid-template-columns: 200px 1fr;
-    gap: 12px;
-    padding: 12px 0;
-    border-top: 1px solid var(--divider);
-}
-
-.rules-group-name {
-    font-weight: 500;
-    color: var(--text-primary);
-    padding-top: 4px;
-}
-
-.rules-chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-}
-
-.rule-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    padding: 4px 4px 4px 12px;
-    border-radius: 16px;
-    background: var(--background);
-    border: 1px solid var(--divider);
-    font-size: 13px;
-    font-family: 'Roboto Mono', monospace;
-    color: var(--text-primary);
-}
-
-.rule-chip button {
-    display: flex;
-    padding: 2px;
-    border: none;
-    border-radius: 50%;
-    background: transparent;
-    box-shadow: none;
-    color: var(--text-secondary);
-    cursor: pointer;
-}
-
-.rule-chip button:hover {
-    background: var(--error-light);
-    color: var(--error-color);
-    transform: none;
-    box-shadow: none;
-}
-
-.rule-chip .material-icons {
-    font-size: 16px;
-}
-
-@media (max-width: 768px) {
-    .rules-form,
-    .rules-group {
-        grid-template-columns: 1fr;
-    }
 }
 
 /* Category icon: never overflows its badge */
@@ -4365,7 +4802,7 @@ button .material-icons {
     margin-bottom: 10px;
 }
 
-/* Failed synchronization: update of the bank modules offered below the log */
+/* Failed synchronization: hint to update the bank modules, below the log */
 .sync-woob-help {
     display: flex;
     flex-wrap: wrap;
@@ -5810,9 +6247,90 @@ a.footer-brand:hover {
     gap: 6px;
 }
 
-/* New release: its link and its button wrap under the text on a narrow screen */
+/* New release: highlighted, unlike the white cards around it (tinted background, accent
+   border, icon badge, the notes as the main action); its link wraps under the text on a
+   narrow screen, the close icon stays in the top right corner */
 .release-banner {
+    position: relative;
     flex-wrap: wrap;
+    padding-right: 56px;
+    background: color-mix(in srgb, var(--primary-color) 12%, var(--surface));
+    border: 1px solid var(--primary-color);
+    border-left-width: 6px;
+    box-shadow: var(--shadow-3);
+}
+
+.release-banner .schema-banner-text {
+    font-weight: 500;
+}
+
+.release-banner-badge {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    border-radius: var(--border-radius-full);
+    background: var(--primary-color);
+    color: var(--on-accent);
+    /* A few pulses when the banner appears, none with reduced motion */
+    animation: release-badge-pulse 1.8s ease-out 3;
+}
+
+@keyframes release-badge-pulse {
+    0% {
+        box-shadow: 0 0 0 0 color-mix(in srgb, var(--primary-color) 55%, transparent);
+    }
+    100% {
+        box-shadow: 0 0 0 12px color-mix(in srgb, var(--primary-color) 0%, transparent);
+    }
+}
+
+a.release-banner-notes {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 14px;
+    border-radius: var(--border-radius-md);
+    background: var(--primary-color);
+    color: var(--on-accent);
+    font-size: 14px;
+    font-weight: 500;
+    text-decoration: underline;
+    box-shadow: var(--shadow-1);
+}
+
+a.release-banner-notes:hover {
+    background: var(--primary-dark);
+    color: var(--on-accent);
+}
+
+a.release-banner-notes .material-icons {
+    font-size: 18px;
+}
+
+/* Close icon without a label: its name is given by aria-label and its tooltip */
+.schema-banner .release-banner-close {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    padding: 6px;
+    background: transparent;
+    color: var(--text-primary);
+    border-radius: var(--border-radius-full);
+    box-shadow: none;
+}
+
+.schema-banner .release-banner-close:hover {
+    background: color-mix(in srgb, var(--primary-color) 22%, var(--surface));
+    color: var(--text-primary);
+    transform: none;
+    box-shadow: none;
+}
+
+.release-banner-close .material-icons {
+    font-size: 20px;
 }
 
 /* Edit and delete buttons side by side in the tables */
@@ -6449,14 +6967,7 @@ a.footer-brand:hover {
     font-size: 18px;
 }
 
-/* ===== API (Administration): Swagger UI framed from /swagger/ ===== */
-.api-docs .panel-header {
-    /* At 320 px the link goes under the title instead of widening the page */
-    flex-wrap: wrap;
-    margin-bottom: 16px;
-}
-
-a.api-docs-open,
+/* ===== Store link (button look) ===== */
 a.app-store-link {
     display: inline-flex;
     align-items: center;
@@ -6471,45 +6982,13 @@ a.app-store-link {
     text-decoration: underline;
 }
 
-a.api-docs-open:hover,
 a.app-store-link:hover {
     background: var(--hover-surface);
     color: var(--text-primary);
 }
 
-a.api-docs-open .material-icons,
 a.app-store-link .material-icons {
     font-size: 18px;
-}
-
-.api-docs-frame {
-    display: block;
-    width: 100%;
-    /* Tall enough to browse the routes, scrolled inside the frame */
-    height: 75vh;
-    min-height: 420px;
-    border: 1px solid var(--divider);
-    border-radius: var(--border-radius-md);
-    background: var(--surface);
-}
-
-/* Swagger UI refused in a frame: why, instead of an empty frame */
-.api-docs-blocked {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    margin: 0;
-    padding: 12px 14px;
-    border-radius: var(--border-radius-sm);
-    background: var(--warning-light);
-    color: var(--text-primary);
-    font-size: 14px;
-    line-height: 1.5;
-}
-
-.api-docs-blocked .material-icons {
-    color: var(--warning-color);
-    font-size: 20px;
 }
 
 /* ===== Transaction detail ===== */
@@ -6527,9 +7006,23 @@ a.app-store-link .material-icons {
     outline-offset: 2px;
 }
 
+/* The amount and, on its right, the « checked » box (#577); one under the other when the
+   window is too narrow for both */
+.transaction-detail-amount-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 16px;
+}
+
 .transaction-detail-amount {
     font-size: 28px;
     font-weight: 600;
+}
+
+.transaction-detail-checked {
+    flex-shrink: 0;
 }
 
 .transaction-detail-amount.positive {
@@ -6607,49 +7100,6 @@ button.transaction-detail-similar .material-icons {
     color: var(--text-primary);
 }
 
-/* ===== Rules: clickable chips ===== */
-button.rule-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 4px 12px;
-    font-weight: 400;
-    cursor: pointer;
-    text-transform: none;
-    letter-spacing: normal;
-    box-shadow: none;
-}
-
-button.rule-chip:hover,
-button.rule-chip:focus-visible {
-    background: color-mix(in srgb, var(--primary-color) 14%, transparent);
-    /* Darker than the brand red: readable on its tinted background (4.5:1) */
-    color: color-mix(in srgb, var(--primary-color) 80%, var(--text-primary));
-    transform: none;
-    box-shadow: none;
-}
-
-.rule-notify {
-    font-size: 14px;
-    color: var(--primary-color);
-}
-
-/* Rule with a notification: light red background */
-button.rule-chip.rule-chip-notify {
-    background: color-mix(in srgb, var(--error-color) 10%, var(--background));
-    border-color: color-mix(in srgb, var(--error-color) 35%, transparent);
-}
-
-button.rule-chip.rule-chip-notify:hover,
-button.rule-chip.rule-chip-notify:focus-visible {
-    background: color-mix(in srgb, var(--error-color) 18%, var(--background));
-    color: color-mix(in srgb, var(--error-color) 80%, var(--text-primary));
-}
-
-.rule-chip-notify .rule-notify {
-    color: var(--error-color);
-}
-
 .rule-count {
     display: flex;
     align-items: center;
@@ -6657,6 +7107,530 @@ button.rule-chip.rule-chip-notify:focus-visible {
     margin: 12px 0 0;
     font-size: 14px;
     color: var(--text-secondary);
+}
+
+/* ===== Rules: the ordered list ===== */
+.rules-list {
+    list-style: none;
+    margin: 12px 0 0;
+    padding: 0;
+}
+
+.rule-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    padding: 10px 0;
+    border-top: 1px solid var(--divider);
+}
+
+.rule-position {
+    min-width: 2ch;
+    font-variant-numeric: tabular-nums;
+    font-weight: 500;
+    color: var(--text-secondary);
+    text-align: right;
+}
+
+/* The summary of the rule, opening its editor: as wide as the row allows */
+button.rule-open {
+    flex: 1 1 180px;
+    min-width: 0;
+    justify-content: flex-start;
+    padding: 8px 12px;
+    background: var(--background);
+    border: 1px solid var(--divider);
+    border-radius: var(--border-radius-md);
+    color: var(--text-primary);
+    font-size: 14px;
+    font-weight: 400;
+    text-align: left;
+    text-transform: none;
+    letter-spacing: normal;
+    box-shadow: none;
+}
+
+button.rule-open:hover,
+button.rule-open:focus-visible {
+    background: color-mix(in srgb, var(--primary-color) 14%, var(--background));
+    /* Darker than the brand red: readable on its tinted background (4.5:1) */
+    color: color-mix(in srgb, var(--primary-color) 80%, var(--text-primary));
+    transform: none;
+    box-shadow: none;
+}
+
+.rule-summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    min-width: 0;
+}
+
+.rule-conditions {
+    overflow-wrap: anywhere;
+}
+
+/* A simple rule: its keyword, as the labels of the bank */
+.rule-conditions.rule-keyword {
+    font-family: 'Roboto Mono', monospace;
+}
+
+.rule-arrow.material-icons {
+    font-size: 16px;
+}
+
+.rule-category {
+    font-weight: 500;
+}
+
+/* Rule with a notification: light red background */
+.rule-row-notify button.rule-open {
+    background: color-mix(in srgb, var(--error-color) 10%, var(--background));
+    border-color: color-mix(in srgb, var(--error-color) 35%, transparent);
+}
+
+.rule-row-notify button.rule-open:hover,
+.rule-row-notify button.rule-open:focus-visible {
+    background: color-mix(in srgb, var(--error-color) 18%, var(--background));
+    color: color-mix(in srgb, var(--error-color) 80%, var(--text-primary));
+}
+
+.rule-row-notify .rule-notify {
+    color: var(--error-color);
+}
+
+.rule-row-notify button.rule-open:hover .rule-notify,
+.rule-row-notify button.rule-open:focus-visible .rule-notify {
+    color: inherit;
+}
+
+/* A disabled rule: dashed, its text readable (no opacity) */
+.rule-row-disabled button.rule-open {
+    border-style: dashed;
+}
+
+.rule-row-disabled .rule-conditions {
+    text-decoration: line-through;
+}
+
+/* "Disabled", next to the summary: text, not only the position of the switch */
+.rule-state {
+    padding: 2px 8px;
+    border: 1px solid var(--divider);
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    background: var(--surface);
+}
+
+.rule-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
+}
+
+.rule-actions .btn-icon {
+    margin: 0;
+}
+
+.rule-actions .btn-icon:hover:not(:disabled) {
+    background: var(--hover-surface);
+    color: var(--text-primary);
+}
+
+.rule-toggle {
+    position: relative;
+    margin-right: 4px;
+    /* Target of 24 px at least (WCAG 2.5.8) */
+    min-height: 24px;
+}
+
+/* ===== Rule editor (#671): if the transaction... then this category, its preview, its options ===== */
+.modal-rule {
+    max-width: 720px;
+}
+
+.modal-body.rule-editor {
+    gap: 18px;
+}
+
+.rule-step,
+.rule-condition,
+.rule-match {
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: none;
+}
+
+/* The title of a step, numbered */
+.rule-step-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0 0 6px;
+    padding: 0;
+    font-size: 16px;
+    font-weight: 500;
+    color: var(--text-primary);
+}
+
+.rule-step-number {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--primary-color) 14%, var(--surface));
+    color: color-mix(in srgb, var(--primary-color) 80%, var(--text-primary));
+    font-size: 13px;
+    font-weight: 600;
+    flex-shrink: 0;
+}
+
+.rule-step > .rules-help,
+.rule-step > .form-group {
+    margin: 0 0 10px 36px;
+}
+
+.modal-body .rule-step > .form-group > label {
+    margin-bottom: 4px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    text-transform: none;
+    letter-spacing: normal;
+}
+
+/* All of them or at least one: a segmented control */
+.rule-match {
+    margin: 0 0 12px 36px;
+}
+
+.rule-match legend {
+    margin-bottom: 6px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-secondary);
+}
+
+.rule-match-options {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 4px;
+    background: var(--background);
+    border: 1px solid var(--divider);
+    border-radius: 999px;
+}
+
+.modal-body .rule-match-options label {
+    /* Holds its hidden radio button: a click on it lands on the pill, not on a condition */
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    text-transform: none;
+    letter-spacing: normal;
+    cursor: pointer;
+}
+
+/* As the other segmented controls: readable in both themes */
+.modal-body .rule-match-options label.active {
+    background: var(--surface);
+    color: var(--primary-color);
+    box-shadow: var(--shadow-1);
+}
+
+/* The radio buttons stay for the keyboard and the screen readers: the pill shows the choice */
+.rule-match-options input {
+    position: absolute;
+    opacity: 0;
+    width: 1px;
+    height: 1px;
+}
+
+.rule-match-options label:focus-within {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 2px;
+}
+
+/* A condition: its number, its fields on one line, its removal */
+.rule-condition {
+    position: relative;
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+    margin-left: 36px;
+    padding: 12px 12px 12px 44px;
+    background: var(--background);
+    border: 1px solid var(--divider);
+    border-radius: var(--border-radius-md);
+}
+
+.rule-condition-number {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    border: 1px solid var(--divider);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.rule-condition-fields {
+    flex: 1;
+    display: grid;
+    grid-template-columns: minmax(110px, 0.8fr) minmax(130px, 1fr) minmax(140px, 1.4fr);
+    gap: 10px;
+    min-width: 0;
+}
+
+.modal-body .rule-condition-fields .form-group {
+    min-width: 0;
+    margin-bottom: 0;
+}
+
+/* Direction: no comparison, its value takes the two last columns */
+.rule-condition-field + .rule-condition-value {
+    grid-column: span 2;
+}
+
+.modal-body .rule-condition-fields label {
+    margin-bottom: 4px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    text-transform: none;
+    letter-spacing: normal;
+}
+
+.rule-condition-fields select,
+.rule-condition-fields input {
+    width: 100%;
+    padding: 10px 12px;
+    font-size: 14px;
+}
+
+/* The keyword, as the labels of the bank */
+.rule-condition-fields input.rule-keyword {
+    font-family: 'Roboto Mono', monospace;
+    text-transform: uppercase;
+}
+
+.rule-condition-remove {
+    flex-shrink: 0;
+}
+
+/* "and" / "or" between two conditions */
+.rule-condition-joiner {
+    display: flex;
+    align-items: center;
+    height: 22px;
+    margin: -4px 0 -4px 36px;
+    padding-left: 12px;
+}
+
+.rule-condition-joiner span {
+    padding: 2px 10px;
+    background: var(--surface);
+    border: 1px solid var(--divider);
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: var(--text-secondary);
+}
+
+.rule-condition-add-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+    margin: 10px 0 0 36px;
+}
+
+button.rule-condition-add {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 14px;
+    background: transparent;
+    border: 1px dashed color-mix(in srgb, var(--primary-color) 50%, var(--divider));
+    border-radius: var(--border-radius-md);
+    box-shadow: none;
+    color: color-mix(in srgb, var(--primary-color) 80%, var(--text-primary));
+    font-size: 14px;
+    font-weight: 500;
+    text-transform: none;
+    letter-spacing: normal;
+}
+
+button.rule-condition-add:hover:not(:disabled),
+button.rule-condition-add:focus-visible {
+    background: color-mix(in srgb, var(--primary-color) 10%, transparent);
+    transform: none;
+    box-shadow: none;
+}
+
+.rule-condition-add-row small {
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+/* The transactions it matches */
+.rule-preview {
+    margin: 0;
+    padding: 14px 16px;
+    /* The secondary texts stay readable on it (4.5:1): no tinted background */
+    background: var(--surface);
+    border: 1px solid color-mix(in srgb, var(--primary-color) 25%, var(--divider));
+    border-left: 4px solid var(--primary-color);
+    border-radius: var(--border-radius-md);
+}
+
+.rule-preview .rule-count {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+    font-size: 15px;
+    font-weight: 500;
+    color: var(--text-primary);
+}
+
+.rule-preview .rule-count .material-icons {
+    font-size: 20px;
+    color: color-mix(in srgb, var(--primary-color) 80%, var(--text-primary));
+}
+
+.rule-samples {
+    list-style: none;
+    margin: 10px 0 0;
+    padding: 0;
+    font-size: 13px;
+    color: var(--text-primary);
+}
+
+.rule-samples li {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    align-items: baseline;
+    gap: 2px 12px;
+    padding: 6px 0;
+    border-top: 1px solid var(--divider);
+}
+
+.rule-sample-date {
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+}
+
+.rule-sample-label {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    font-family: 'Roboto Mono', monospace;
+}
+
+.rule-sample-amount {
+    font-variant-numeric: tabular-nums;
+    font-weight: 500;
+    text-align: right;
+    white-space: nowrap;
+}
+
+.rule-sample-amount.positive {
+    color: var(--success-color);
+}
+
+.rule-preview-note {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    margin: 10px 0 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.rule-preview-note .material-icons {
+    font-size: 16px;
+}
+
+/* Options: switches, as in the list of the rules */
+.rule-options {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+}
+
+.rule-option {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 12px 14px;
+    border: 1px solid var(--divider);
+    border-radius: var(--border-radius-md);
+}
+
+.modal-body .rule-option label.toggle-switch {
+    display: inline-flex;
+    margin: 0;
+    font-size: 14px;
+    color: var(--text-primary);
+    text-transform: none;
+    letter-spacing: normal;
+}
+
+.rule-option-help {
+    margin-left: 50px;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+@media (max-width: 600px) {
+    .rule-step > .rules-help,
+    .rule-step > .form-group,
+    .rule-match,
+    .rule-condition,
+    .rule-condition-add-row,
+    .rule-condition-joiner {
+        margin-left: 0;
+    }
+
+    .rule-condition {
+        align-items: flex-start;
+        padding-left: 12px;
+        padding-top: 40px;
+    }
+
+    .rule-condition-fields {
+        grid-template-columns: 1fr;
+    }
+
+    .rule-condition-field + .rule-condition-value {
+        grid-column: auto;
+    }
+
+    .rule-options {
+        grid-template-columns: 1fr;
+    }
 }
 
 .sql-editor .CodeMirror-scroll {
@@ -6720,12 +7694,28 @@ textarea:focus-visible,
     transition: transform var(--transition-fast), box-shadow var(--transition-fast), background var(--transition-slow);
 }
 
-.budget-card.budget-card-filled.status-near {
-    --budget-fill-color: color-mix(in srgb, var(--warning-color) 22%, var(--surface));
+.budget-card.budget-card-filled.status-warn {
+    --budget-fill-color: color-mix(in srgb, var(--budget-warn) 22%, var(--surface));
 }
 
 .budget-card.budget-card-filled.status-over {
     --budget-fill-color: color-mix(in srgb, var(--error-color) 18%, var(--surface));
+}
+
+/* The amount spent (and overspent) in the color of the status, mixed with the text color to stay readable on
+   the fill (at least 4.6:1 in both themes) */
+.budget-card.budget-card-filled .budget-card-amounts .spent {
+    color: color-mix(in srgb, var(--success-color) 75%, var(--text-primary));
+}
+
+.budget-card.budget-card-filled.status-warn .budget-card-amounts .spent,
+.budget-card.budget-card-filled.status-warn .budget-card-foot .negative {
+    color: color-mix(in srgb, var(--budget-warn) 60%, var(--text-primary));
+}
+
+.budget-card.budget-card-filled.status-over .budget-card-amounts .spent,
+.budget-card.budget-card-filled.status-over .budget-card-foot .negative {
+    color: color-mix(in srgb, var(--error-color) 80%, var(--text-primary));
 }
 
 /* The secondary texts of a filled card (budget, remaining, percent, note): darker than
@@ -6796,12 +7786,31 @@ textarea:focus-visible,
 }
 
 .log-entry-head {
+    cursor: pointer;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     font-size: 12px;
     color: var(--text-secondary);
+}
+
+.log-entry-head .log-toggle,
+.log-entry-head .log-toggle:hover {
+    display: inline-flex;
+    align-items: center;
+    padding: 0;
+    margin-left: -4px;
+    border: none;
+    background: none;
+    box-shadow: none;
+    transform: none;
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+
+.log-entry-head .log-toggle .material-icons {
+    font-size: 18px;
 }
 
 .log-level {
@@ -7375,7 +8384,8 @@ button.recurring-calendar-entry:hover {
 }
 
 /* The tint of a changed setting lowers the contrast of the grey help (4.3:1) */
-.config-row.changed .config-help {
+.config-row.changed .config-help,
+.config-row.changed .config-default {
     color: var(--text-primary);
 }
 
@@ -7398,9 +8408,15 @@ button.recurring-calendar-entry:hover {
     color: var(--text-primary);
 }
 
-.config-help {
+.config-help,
+.config-default {
     font-size: 12px;
     color: var(--text-secondary);
+}
+
+/* Value that applies when the setting is not set (#670) */
+.config-default {
+    font-style: italic;
 }
 
 /* Risk of a setting (woob_relabel): dark orange text on its light tint (WCAG AA 5.6:1) */
@@ -8045,7 +9061,6 @@ button.recurring-calendar-entry:hover {
     .agent-tab,
     .category-chip,
     .progress-chip,
-    .rule-chip,
     input,
     select,
     textarea {
@@ -9900,7 +10915,8 @@ button.is-busy:not(.btn-confirm-danger):hover {
     }
 
     .transactions-list .transaction-date .recurring-badge,
-    .transactions-list .transaction-date .split-badge {
+    .transactions-list .transaction-date .split-badge,
+    .transactions-list .transaction-date .scam-badge {
         margin-left: 0;
     }
 
@@ -9924,10 +10940,243 @@ button.is-busy:not(.btn-confirm-danger):hover {
     white-space: nowrap;
 }
 
-/* Amount of a rule on its chip ("PAYPAL · 10,00 €"): same color as the keyword (contrast) */
-.rule-amount {
-    margin-left: 4px;
+/* Read-only member (role viewer): reminder next to the name in the header */
+.read-only-chip {
+    margin-left: 8px;
+    white-space: nowrap;
+    /* Its own colors, whatever the header behind: #1F2937 on white = 14.7:1 */
+    background: #FFFFFF;
+    color: #1F2937;
+}
+
+/* Read-only member: whether a transaction is checked, shown and not clickable */
+.transaction-check-static {
+    cursor: default;
+}
+
+.transaction-check-static:hover {
+    background: transparent;
+}
+
+.transaction-check-static:hover .material-icons {
+    color: var(--text-secondary);
+}
+
+.transaction-check-static.checked:hover .material-icons {
+    color: var(--success-color);
+}
+
+/* Read-only member: the detail of a transaction as text */
+.transaction-detail-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text-primary);
+    font-size: 14px;
+}
+
+.transaction-detail-state .material-icons {
+    font-size: 20px;
+    color: var(--text-secondary);
+}
+
+.transaction-detail-state.checked .material-icons {
+    color: var(--success-color);
+}
+
+.transaction-detail-comment-text {
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+}
+
+h4.detail-section-title {
+    margin: 0 0 8px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+/* Bank credentials stored in clear, or encrypted with a lost key (Accounts page,
+   administrators): the colors of an error note */
+.bank-credentials-notice {
+    margin: 12px 0;
+    padding: 8px 12px;
+    border-radius: var(--border-radius-sm);
+    background: var(--error-light);
+    color: var(--error-color);
+    font-size: 13px;
+    word-break: break-word;
+}
+
+.bank-credentials-notice a {
+    margin-left: 6px;
+    color: inherit;
+    text-decoration: underline;
+}
+
+/* ===== Rules: the tree of the categories (#610, #656) ===== */
+.rules-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+}
+
+.rules-tree-tools {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 4px 0 12px;
+}
+
+.rules-tree-group + .rules-tree-group {
+    margin-top: 20px;
+}
+
+.rules-tree,
+.rules-tree ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+/* A category: folds or unfolds its rules */
+button.rules-tree-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 6px 0;
+    background: none;
+    border: none;
+    border-bottom: 1px solid var(--divider);
+    border-radius: 0;
+    box-shadow: none;
+    color: var(--text-primary);
+    font-size: 15px;
+    font-weight: 500;
+    text-align: left;
+    text-transform: none;
+    letter-spacing: normal;
+}
+
+button.rules-tree-row:hover,
+button.rules-tree-row:focus-visible {
+    background: color-mix(in srgb, var(--primary-color) 8%, transparent);
+    color: var(--text-primary);
+    transform: none;
+    box-shadow: none;
+}
+
+button.rules-tree-row.child {
+    font-weight: 400;
+}
+
+.rules-tree-caret.material-icons {
+    font-size: 20px;
+    color: var(--text-secondary);
+}
+
+/* The sub-categories, under their parent */
+.rules-tree .rules-tree-sub {
+    margin-left: 28px;
+    padding-left: 12px;
+    border-left: 2px solid var(--divider);
+}
+
+/* The rules of a category: chips, in their order */
+.rules-tree .rule-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 0 10px 66px;
+}
+
+button.rule-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 32px;
+    padding: 4px 10px;
+    background: var(--background);
+    border: 1px solid var(--divider);
+    border-radius: var(--border-radius-md);
+    box-shadow: none;
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 400;
+    text-transform: none;
+    letter-spacing: normal;
+}
+
+button.rule-chip:hover,
+button.rule-chip:focus-visible {
+    background: color-mix(in srgb, var(--primary-color) 14%, var(--background));
+    color: color-mix(in srgb, var(--primary-color) 80%, var(--text-primary));
+    transform: none;
+    box-shadow: none;
+}
+
+.rule-chip-position {
+    font-size: 11px;
+    font-weight: 500;
     font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+}
+
+button.rule-chip:hover .rule-chip-position,
+button.rule-chip:focus-visible .rule-chip-position {
+    color: inherit;
+}
+
+.rule-chip .material-icons {
+    font-size: 16px;
+}
+
+/* A disabled rule: dashed and struck, its text readable (no opacity) */
+button.rule-chip.rule-chip-off {
+    border-style: dashed;
+}
+
+.rule-chip-off .rule-conditions {
+    text-decoration: line-through;
+}
+
+/* A rule with a notification: light red */
+button.rule-chip.rule-chip-notify {
+    background: color-mix(in srgb, var(--error-color) 10%, var(--background));
+    border-color: color-mix(in srgb, var(--error-color) 35%, transparent);
+}
+
+.rule-chip-notify .rule-chip-position {
+    color: var(--text-primary);
+}
+
+.rule-chip-notify .rule-notify,
+.rule-chip-warning.material-icons {
+    color: var(--error-color);
+}
+
+button.rule-chip:hover .material-icons,
+button.rule-chip:focus-visible .material-icons {
+    color: inherit;
+}
+
+/* Adds a rule giving this category */
+button.rule-chip.rule-chip-add {
+    border-style: dashed;
+    color: color-mix(in srgb, var(--primary-color) 80%, var(--text-primary));
+    background: transparent;
+}
+
+@media (max-width: 768px) {
+    .rules-tree .rules-tree-sub {
+        margin-left: 12px;
+    }
+
+    .rules-tree .rule-chips {
+        padding-left: 30px;
+    }
 }
 
 /* Balances tab: a card per account (those of the tags), grouped by owner */

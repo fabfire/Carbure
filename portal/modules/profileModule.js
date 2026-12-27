@@ -54,6 +54,16 @@ export function isLoopbackUrl(url) {
     return host === 'localhost' || host.endsWith('.localhost') || /^127\./.test(host) || host === '[::1]';
 }
 
+/**
+ * Whether a user is a read-only member (role viewer): the portal hides the actions that
+ * write the household data, the API refuses them anyway (403 read_only)
+ * @param {Object|null} user - User as returned by the API (role)
+ * @returns {boolean}
+ */
+export function isReadOnlyUser(user) {
+    return !!(user && user.role === 'viewer');
+}
+
 /** Sub-tabs of the profile page, in their order */
 export const PROFILE_TABS = [
     { key: 'profile', icon: 'person', label: 'profileTabProfile' },
@@ -118,6 +128,7 @@ export function createProfileModule(getApiService) {
                     firstname: '',
                     lastname: '',
                     password: '',
+                    currentPassword: '',
                     language: 'fr',
                     theme: 'system'
                 }
@@ -125,6 +136,16 @@ export function createProfileModule(getApiService) {
         },
 
         computed: {
+            /**
+             * Whether the profile form asks the current password: a new password is typed
+             * or the email differs from the saved one (the API requires it then, #637)
+             * @returns {boolean}
+             */
+            profileNeedsCurrentPassword() {
+                const email = (this.currentUser && this.currentUser.email) || '';
+                return Boolean(this.profileForm.password) || (this.profileForm.email !== '' && this.profileForm.email !== email);
+            },
+
             /**
              * Whether the banner of a new release is shown: a newer release, not hidden
              * in this browser
@@ -182,7 +203,16 @@ export function createProfileModule(getApiService) {
              * @returns {boolean}
              */
             isAdmin() {
-                return !!(this.currentUser && Number(this.currentUser.is_admin));
+                return !!(this.currentUser && this.currentUser.role === 'admin');
+            },
+
+            /**
+             * Read-only member (role viewer): the API refuses what he would write of the household
+             * data, so every such action is hidden from him (the server stays the reference)
+             * @returns {boolean}
+             */
+            isViewer() {
+                return isReadOnlyUser(this.currentUser);
             },
 
             /**
@@ -234,7 +264,7 @@ export function createProfileModule(getApiService) {
                         this.changeLocale(language);
                     }
 
-                    if (Number(this.currentUser.is_admin)) {
+                    if (this.currentUser.role === 'admin') {
                         this.loadSchemaStatus();
                         this.loadRelease();
                     }
@@ -261,10 +291,12 @@ export function createProfileModule(getApiService) {
             },
 
             /**
-             * Hides the banner of the release shown, until a newer one
+             * Hides the banner of the release shown, until a newer one; the focus, on its
+             * close button that disappears, goes to the content of the tab
              */
             dismissRelease() {
                 this.releaseDismissed = this.releaseStatus ? this.releaseStatus.latest : '';
+                this.focusMain();
                 try {
                     localStorage.setItem(RELEASE_DISMISSED_KEY, this.releaseDismissed);
                 } catch (error) {
@@ -390,6 +422,7 @@ export function createProfileModule(getApiService) {
                     firstname: user.firstname || '',
                     lastname: user.lastname || '',
                     password: '',
+                    currentPassword: '',
                     language: user.language || this.locale,
                     theme: user.theme || 'system'
                 };
@@ -399,6 +432,7 @@ export function createProfileModule(getApiService) {
                 this.loadBrowsers();
                 this.loadAppServer();
                 this.loadNotifications();
+                this.loadBalanceAlerts();
                 this.loadMfaStatus();
             },
 
@@ -684,14 +718,19 @@ export function createProfileModule(getApiService) {
                     return;
                 }
 
-                if (this.profileForm.password && this.profileForm.password.length < 6) {
+                if (this.profileForm.password && this.profileForm.password.length < 8) {
                     this.showToast(this.t('passwordTooShort'));
+                    return;
+                }
+                if (this.profileNeedsCurrentPassword && !this.profileForm.currentPassword) {
+                    this.showToast(this.t('currentPasswordRequired'));
                     return;
                 }
 
                 this.savingProfile = true;
                 try {
-                    this.currentUser = await apiService.updateUser(
+                    // A new password closes the other sessions: the API renews the cookie of this one
+                    const { session: _session, ...user } = await apiService.updateUser(
                         this.currentUser.id,
                         this.profileForm.email,
                         this.profileForm.firstname,
@@ -699,10 +738,13 @@ export function createProfileModule(getApiService) {
                         this.profileForm.password,
                         this.profileForm.language,
                         undefined,
-                        undefined,
-                        this.profileForm.theme
+                        this.profileForm.theme,
+                        null,
+                        this.profileNeedsCurrentPassword ? this.profileForm.currentPassword : null
                     );
+                    this.currentUser = user;
                     this.profileForm.password = '';
+                    this.profileForm.currentPassword = '';
                     applyTheme(this.currentUser.theme);
                     // The email channel depends on the address of the profile
                     this.loadNotifications();

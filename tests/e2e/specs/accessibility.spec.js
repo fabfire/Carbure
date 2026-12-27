@@ -41,7 +41,7 @@ test('every tab is readable, buttons on hover included', async ({ adminPage: pag
     }
 
     await page.locator('.tabs').getByRole('button', { name: tr('tabAdministration'), exact: true }).click();
-    for (const tab of ['tabUsers', 'tabCategories', 'tabSync', 'tabPush', 'tabAgents', 'tabLogs', 'tabSettings', 'tabBackup', 'tabPurge']) {
+    for (const tab of ['tabUsers', 'tabDevices', 'tabCategories', 'tabSync', 'tabPush', 'tabAgents', 'tabLogs', 'tabSettings', 'tabBackup', 'tabPurge', 'tabLab']) {
         await page.getByRole('tab', { name: tr(tab), exact: true }).click();
         await expect(page.getByRole('tab', { name: tr(tab), exact: true })).toHaveAttribute('aria-selected', 'true');
         await page.waitForLoadState('networkidle');
@@ -49,6 +49,51 @@ test('every tab is readable, buttons on hover included', async ({ adminPage: pag
         problems.push(...await contrastProblems(page, tr(tab)));
     }
 
+    expect(problems).toEqual([]);
+});
+
+test('the rules and their editor are readable: conditions, preview, a disabled rule (#530)', async ({ adminPage: page }) => {
+    const problems = [];
+    await openTab(page, tr('tabRules'));
+    // A disabled rule in the list (by priority), then in the tree of the categories
+    await page.getByRole('button', { name: tr('rulesViewPriority'), exact: true }).click();
+    await page.getByRole('switch', { name: tr('ruleEnabledOf', { rule: 'SALAIRE' }) }).focus();
+    await page.keyboard.press('Space');
+    await expect(page.locator('.toast')).toHaveText(tr('ruleDisabledToast'));
+    problems.push(...await contrastProblems(page, `${tr('tabRules')} (${tr('ruleStateDisabled')})`));
+    await page.getByRole('button', { name: tr('rulesViewCategory'), exact: true }).click();
+    await expect(page.locator('.rule-chip-off')).toHaveCount(1);
+    problems.push(...await contrastProblems(page, `${tr('tabRules')} (${tr('rulesViewCategory')})`));
+
+    // The editor: three conditions, at least one, its preview with the transactions matched
+    await page.getByRole('button', { name: tr('addRuleTitle') }).click();
+    const modal = page.getByRole('dialog', { name: tr('addRuleTitle') });
+    const condition = number => modal.getByRole('group', { name: tr('ruleConditionNumber', { number }), exact: true });
+    await condition(1).getByLabel(tr('ruleConditionValue')).fill('CB');
+    await modal.getByRole('button', { name: tr('ruleConditionAdd') }).click();
+    await condition(2).getByLabel(tr('ruleConditionField')).selectOption('amount');
+    await condition(2).getByLabel(tr('ruleConditionAmount', { currency: '€' })).fill('50');
+    await modal.getByRole('button', { name: tr('ruleConditionAdd') }).click();
+    await condition(3).getByLabel(tr('ruleConditionField')).selectOption('direction');
+    await modal.getByRole('group', { name: tr('ruleMatch') }).getByLabel(tr('ruleMatch_any')).check();
+    await expect(modal.locator('.rule-samples li').first()).toBeVisible();
+    problems.push(...await contrastProblems(page, tr('addRuleTitle')));
+    expect(problems).toEqual([]);
+});
+
+test('the tabs of a read-only member are readable, the detail of a transaction as text included (#539)', async ({ viewerPage: page }) => {
+    const problems = [];
+    for (const tab of ['tabTransactions', 'tabBudget', 'tabInsights', 'tabTrends', 'tabTags']) {
+        await openTab(page, tr(tab));
+        await expect(page.locator('.tab-button.active')).toContainText(tr(tab));
+        await page.waitForLoadState('networkidle');
+        await page.waitForTimeout(300);
+        problems.push(...await contrastProblems(page, `${tr(tab)} (read-only)`));
+    }
+    await openTab(page, tr('tabTransactions'));
+    await page.locator('.transaction-item').first().getByRole('button', { name: new RegExp(tr('transactionDetail')) }).click();
+    await expect(page.getByRole('dialog', { name: tr('transactionDetail') })).toBeVisible();
+    problems.push(...await contrastProblems(page, `${tr('transactionDetail')} (read-only)`));
     expect(problems).toEqual([]);
 });
 
@@ -199,13 +244,18 @@ test('the registration on the push service and the test push are readable', asyn
     expect(problems).toEqual([]);
 });
 
-test('the API tab is readable, its link on hover included', async ({ adminPage: page }) => {
-    // A test of its own: Swagger UI, framed by the tab, is long to load
-    await page.locator('.tabs').getByRole('button', { name: tr('tabAdministration'), exact: true }).click();
-    await page.getByRole('tab', { name: tr('tabApi'), exact: true }).click();
-    await expect(page.getByRole('tab', { name: tr('tabApi'), exact: true })).toHaveAttribute('aria-selected', 'true');
-    await expect(page.frameLocator('iframe.api-docs-frame').locator('.opblock').first()).toBeVisible({ timeout: 15_000 });
-    expect(await contrastProblems(page, tr('tabApi'))).toEqual([]);
+test('the banner of a new release is readable, its link and its close icon on hover included (#520)', async ({ page, adminPage }) => {
+    const release = { enabled: true, current: '1.9.1', latest: '1.10.0', url: 'https://github.com/carbure-org/Carbure/releases/tag/v1.10.0', available: true, checked_at: '2026-11-01 10:00:00' };
+    await page.route('**/api/system/release', route => route.fulfill({ json: release }));
+    await page.reload();
+    await expect(page.locator('.release-banner')).toBeVisible();
+    expect(await contrastProblems(page, 'release banner')).toEqual([]);
+
+    // Closed from the keyboard: the focus is not lost with its button, it goes to the content of the tab (#568)
+    await page.locator('.release-banner').getByRole('button', { name: tr('releaseDismiss') }).focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.release-banner')).toHaveCount(0);
+    await expect(page.locator('#main-content')).toBeFocused();
 });
 
 test('the accounts grouped under their bank are readable', async ({ adminPage: page }) => {
@@ -361,6 +411,18 @@ test('the menus, modals and the synchronization log are readable', async ({ admi
     await page.keyboard.press('Escape');
     await expect(rename).toHaveCount(0);
 
+    // The credentials of a connected bank typed again (#532): its settings, then an error of the bank
+    await page.getByRole('button', { name: tr('editBankCredentialsOf', { bank: 'BNP Paribas (bnp)' }) }).click();
+    const credentialsTitle = tr('editBankCredentialsTitle', { bank: 'BNP Paribas (bnp)' });
+    const credentials = page.getByRole('dialog', { name: credentialsTitle });
+    await expect(credentials.locator('fieldset.bank-setup input').first()).toBeVisible();
+    await expect(credentials.getByRole('button', { name: tr('bankCredentialsSave') })).toBeEnabled();
+    await credentials.getByRole('button', { name: tr('bankCredentialsSave') }).click();
+    await expect(credentials.locator('fieldset.bank-setup').getByRole('alert')).toBeVisible();
+    problems.push(...await contrastProblems(page, credentialsTitle));
+    await page.keyboard.press('Escape');
+    await expect(credentials).toHaveCount(0);
+
     // Confirmation of the removal of a bank: at rest, then its action running (the
     // request held, its button with a loader), then failed (the error in the modal)
     let release;
@@ -392,43 +454,20 @@ test('the menus, modals and the synchronization log are readable', async ({ admi
     expect(problems).toEqual([]);
 });
 
-test('the update of the bank modules offered after a failed synchronization is readable', async ({ adminPage: page }) => {
+test('the advice to update the bank modules after a failed synchronization is readable', async ({ adminPage: page }) => {
     await openTab(page, tr('tabAccounts'));
     await page.locator('.account-item').filter({ hasText: 'fail@bank' }).getByRole('button', { name: tr('syncAccount') }).click();
     await expect(page.locator('.sync-status')).toContainText(tr('syncStatus_error'), { timeout: 15_000 });
 
-    const update = page.locator('.sync-woob-help').getByRole('button', { name: tr('woobUpdateButton') });
-    // Log collapsed, then open: the help and its button at rest and on hover
-    await expect(update).toBeVisible();
+    // Log collapsed, then open: the help sentence, without a button of its own
+    const help = page.locator('.sync-woob-help');
+    await expect(help).toBeVisible();
+    await expect(help.getByRole('button')).toHaveCount(0);
     const problems = [...await contrastProblems(page, 'sync help')];
     await page.getByRole('button', { name: tr('syncShowLog') }).click();
     await expect(page.locator('.sync-log')).toBeVisible();
     problems.push(...await contrastProblems(page, 'sync help (log open)'));
-
-    // On keyboard focus: a ring of 2px at least, the text still readable (the log before
-    // it is focusable too, to scroll it with the keyboard)
-    await update.focus();
-    await page.keyboard.press('Shift+Tab');
-    await expect(page.getByRole('list', { name: tr('syncLogLabel') })).toBeFocused();
-    await page.keyboard.press('Tab');
-    await expect(update).toBeFocused();
-    const outline = await update.evaluate(el => {
-        const style = getComputedStyle(el);
-        return { style: style.outlineStyle, width: parseFloat(style.outlineWidth) };
-    });
-    expect(outline.style).not.toBe('none');
-    expect(outline.width).toBeGreaterThanOrEqual(2);
-    problems.push(...await contrastProblems(page, 'sync help (focus)'));
     expect(problems).toEqual([]);
-
-    // In forced colors: a visible border, like the other buttons
-    await page.emulateMedia({ forcedColors: 'active' });
-    const border = await update.evaluate(el => {
-        const style = getComputedStyle(el);
-        return { style: style.borderTopStyle, width: parseFloat(style.borderTopWidth) };
-    });
-    expect(border.style).not.toBe('none');
-    expect(border.width).toBeGreaterThanOrEqual(1);
 });
 
 test('the two-factor authentication is readable: login steps and profile', async ({ page, api }) => {
@@ -488,6 +527,24 @@ test('the registration of an app in the profile is readable', async ({ userPage:
     await expect(page.locator('.profile-mfa').getByRole('img', { name: tr('mfaQrLabel') })).toBeVisible();
 
     expect(await contrastProblems(page, tr('mfaSetupButton'))).toEqual([]);
+});
+
+test('the sessions block of the devices and its confirmation are readable', async ({ userPage: page }) => {
+    await page.locator('.user-menu-toggle').click();
+    await page.getByRole('menuitem', { name: tr('myProfile') }).click();
+    await page.getByRole('tab', { name: tr('myDevices'), exact: true }).click();
+    const sessions = page.getByRole('group', { name: tr('sessionsTitle') });
+    await sessions.scrollIntoViewIfNeeded();
+    expect(await contrastProblems(page, tr('sessionsTitle'))).toEqual([]);
+
+    await sessions.getByRole('button', { name: tr('signOutEverywhere') }).click();
+    const dialog = page.getByRole('dialog', { name: tr('signOutEverywhere') });
+    await expect(dialog.locator('#confirm-dialog-warning')).toHaveText(tr('signOutEverywhereWarning'));
+    const problems = await contrastProblems(page, tr('signOutEverywhere'));
+    await dialog.getByRole('button', { name: tr('cancel') }).click();
+    await expect(dialog).toHaveCount(0);
+
+    expect(problems).toEqual([]);
 });
 
 test('the confirmation resetting the two-factor authentication of a user is readable', async ({ adminPage: page }) => {
@@ -624,7 +681,7 @@ test('the custom charts of the trends, their range and their modal are readable'
     await openTab(page, tr('tabTrends'));
     await expect(page.locator('.trend-custom-chart')).toHaveCount(2);
     await page.getByRole('button', { name: tr('trendsCustomRange') }).click();
-    await expect(page.getByLabel(tr('trendsFrom'), { exact: true })).toBeVisible();
+    await expect(page.getByRole('group', { name: tr('trendsFrom'), exact: true })).toBeVisible();
     await page.waitForLoadState('networkidle');
     problems.push(...await contrastProblems(page, tr('trendsCustomRange')));
 
@@ -635,6 +692,13 @@ test('the custom charts of the trends, their range and their modal are readable'
     await dialog.getByRole('combobox', { name: tr('trendChartType') }).selectOption('insight');
     await expect(dialog.getByRole('combobox', { name: tr('trendChartInsight') })).toBeVisible();
     problems.push(...await contrastProblems(page, tr('trendChartInsight')));
+    await dialog.getByRole('button', { name: tr('cancel') }).click();
+
+    // The data of a chart as a table, with its export buttons (#681)
+    await page.getByRole('button', { name: tr('trendTableShowOf', { name: tr('trendsFlowsTitle') }) }).click();
+    const table = page.getByRole('dialog', { name: tr('trendsFlowsTitle') });
+    await expect(table.locator('tbody tr').first()).toBeVisible();
+    problems.push(...await contrastProblems(page, tr('trendTableShow')));
 
     expect(problems).toEqual([]);
 });

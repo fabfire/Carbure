@@ -84,11 +84,17 @@ class BackupDataTest extends TestCase
         $this->assertSame([['user', 1, 'above', '1234567890.50', null]], BackupData::validate('insight_alerts',
             [['user_id' => 'user', 'insight_id' => 1, 'direction' => 'above', 'threshold' => 1234567890.5, 'notified_month' => null]]));
 
+        // Balance alerts: a negative threshold, up to DECIMAL(15,2), armed when not said
+        $this->assertSame([['user', '111', 'bnp', 'below', '-9999999999999.99', 0]], BackupData::validate('balance_alerts',
+            [['user_id' => 'user', 'account_number' => '111', 'bank_name' => 'bnp', 'direction' => 'below', 'threshold' => -9999999999999.99]]));
+
         $this->assertSame([], BackupData::validate('budgets', []));
         $this->assertSame([[0, 'Aucune', 0, 'HORS-BUDGET', 'help', 'grey']],
             BackupData::validate('categories', [['id' => 0, 'name' => 'Aucune', 'parent_category' => 0, 'type' => 'HORS-BUDGET', 'icon' => 'help', 'color' => 'grey']]));
-        $this->assertSame([['u1', '2026-01-01 00:00:00', null]],
-            BackupData::validate('deleted_transactions', [['uuid' => 'u1', 'deleted_at' => '2026-01-01 00:00:00', 'user_id' => null]]));
+        // account_number is missing from an older backup: none (deleted on every account)
+        $this->assertSame([['u1', '2026-01-01 00:00:00', null, ''], ['u1', '2026-01-02 00:00:00', null, '222']],
+            BackupData::validate('deleted_transactions', [['uuid' => 'u1', 'deleted_at' => '2026-01-01 00:00:00', 'user_id' => null],
+                ['uuid' => 'u1', 'deleted_at' => '2026-01-02 00:00:00', 'user_id' => null, 'account_number' => '222']]));
     }
 
     /**
@@ -115,7 +121,7 @@ class BackupDataTest extends TestCase
             'bad user' => ['transactions', [['user' => ['admin']] + self::TRANSACTION], 'invalid user'],
             'long user' => ['deleted_transactions', [['uuid' => 'u1', 'deleted_at' => '2026-01-01 00:00:00', 'user_id' => str_repeat('u', 21)]], 'invalid user_id'],
             'repeated uuid' => ['deleted_transactions', [['uuid' => 'u1', 'deleted_at' => '2026-01-01 00:00:00', 'user_id' => null],
-                ['uuid' => 'u1', 'deleted_at' => '2026-01-02 00:00:00', 'user_id' => null]], 'deleted_transactions: repeated uuid: u1'],
+                ['uuid' => 'u1', 'deleted_at' => '2026-01-02 00:00:00', 'user_id' => null]], 'deleted_transactions: repeated uuid,account_number: u1,'],
             'impossible datetime' => ['transactions', [['imported' => '2026-02-29 10:00:00'] + self::TRANSACTION], 'invalid imported'],
             'number as date' => ['budgets', [['id' => 1, 'category' => 1, 'amount' => 1, 'date' => 20260201]], 'invalid date'],
             'float id' => ['budgets', [['id' => 1.5, 'category' => 1, 'amount' => 1, 'date' => '2026-02-01']], 'invalid id'],
@@ -125,6 +131,10 @@ class BackupDataTest extends TestCase
             'threshold too big' => ['insight_alerts', [['user_id' => 'user', 'insight_id' => 1, 'direction' => 'below', 'threshold' => 1e10]], 'invalid threshold'],
             'repeated alert' => ['insight_alerts', [['user_id' => 'user', 'insight_id' => 1, 'direction' => 'above', 'threshold' => 1],
                 ['user_id' => 'user', 'insight_id' => 1, 'direction' => 'below', 'threshold' => 2]], 'insight_alerts: repeated user_id,insight_id: user,1'],
+            'alert without account' => ['balance_alerts', [['user_id' => 'user', 'account_number' => '', 'bank_name' => 'bnp', 'direction' => 'below', 'threshold' => 1]],
+                'invalid account_number'],
+            'balance threshold too big' => ['balance_alerts', [['user_id' => 'user', 'account_number' => '111', 'bank_name' => 'bnp', 'direction' => 'below', 'threshold' => 1e13]],
+                'invalid threshold'],
             'unknown' => ['users', [], 'Unknown dataset: users'],
         ];
     }

@@ -3,6 +3,7 @@
 use Carbure\Lib\Config;
 use Carbure\Lib\Db;
 use Carbure\Lib\MfaChallenge;
+use Carbure\Lib\Schema;
 use Carbure\Lib\Totp;
 use Carbure\Resources\Mfa;
 use Carbure\Resources\TrustedBrowser;
@@ -30,11 +31,11 @@ class MfaTest extends DatabaseTestCase
     }
 
     /**
-     * Force the cached state of the migration (null: checked again).
+     * Force the state of the migration (null: checked again).
      */
     private function setAvailable($available)
     {
-        (new ReflectionProperty(Mfa::class, 'available'))->setValue(null, $available);
+        (new ReflectionProperty(Schema::class, 'known'))->setValue(null, $available === null ? [] : ['user_mfa' => $available]);
     }
 
     /**
@@ -158,6 +159,27 @@ class MfaTest extends DatabaseTestCase
         $challenge = User::login('user', 'userpass', null, true);
         $this->assertSame('verify', $challenge['mfa']);
         $this->assertSame(2, Mfa::login($challenge['mfa_token'], Totp::code($secret, time()))['sub']);
+    }
+
+    public function testARevocationClosesThePendingChallenge()
+    {
+        $secret = $this->enroll(self::USER);
+        $challenge = User::login('user', 'userpass', null, true);
+
+        // Password changed (or "sign out everywhere") before the code is given
+        $this->loginAs(self::ADMIN);
+        User::signOutEverywhere(self::USER);
+        unset($_SERVER['HTTP_AUTHORIZATION']);
+        try {
+            Mfa::login($challenge['mfa_token'], Totp::code($secret, time()));
+            $this->fail('Challenge accepted');
+        } catch (Error $e) {
+            $this->assertSame(403, $e->getCode());
+        }
+
+        // A login started after the revocation, even within the same second, goes through
+        $next = User::login('user', 'userpass', null, true);
+        $this->assertSame(self::USER, Mfa::login($next['mfa_token'], Totp::code($secret, time()))['sub']);
     }
 
     public function testWrongCodesLockTheAccount()
@@ -399,7 +421,7 @@ class MfaTest extends DatabaseTestCase
         User::update(self::USER, null, 'Ugo');
         $this->assertSame(1, (int)Db::queryOne("SELECT COUNT(*) AS c FROM mfa_trusted_browser", "")['c']);
 
-        User::update(self::USER, null, null, null, 'new-password');
+        User::update(self::USER, null, null, null, 'new-password', current_password: 'userpass');
         $this->assertSame(0, (int)Db::queryOne("SELECT COUNT(*) AS c FROM mfa_trusted_browser", "")['c']);
     }
 

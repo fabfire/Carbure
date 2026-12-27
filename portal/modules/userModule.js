@@ -27,7 +27,7 @@ export function createUserModule(getApiService) {
                     email: '',
                     firstname: '',
                     lastname: '',
-                    is_admin: 0
+                    role: 'member'
                 }
             };
         },
@@ -59,6 +59,24 @@ export function createUserModule(getApiService) {
             },
 
             /**
+             * Role of a user, as the API returns it
+             * @param {Object} user - User
+             * @returns {string} admin, member or viewer
+             */
+            userRole(user) {
+                return ['admin', 'viewer'].includes(user.role) ? user.role : 'member';
+            },
+
+            /**
+             * Translation key of a role
+             * @param {string} role - admin, member or viewer
+             * @returns {string}
+             */
+            roleLabel(role) {
+                return { admin: 'role_admin', viewer: 'role_viewer' }[role] || 'role_user';
+            },
+
+            /**
              * Opens the user modal for creating a new user
              */
             openAddUserModal() {
@@ -69,7 +87,7 @@ export function createUserModule(getApiService) {
                     email: '',
                     firstname: '',
                     lastname: '',
-                    is_admin: 0
+                    role: 'member'
                 };
                 this.showUserModal = true;
             },
@@ -86,7 +104,7 @@ export function createUserModule(getApiService) {
                     email: user.email,
                     firstname: user.firstname || '',
                     lastname: user.lastname || '',
-                    is_admin: Number(user.is_admin) ? 1 : 0
+                    role: this.userRole(user)
                 };
                 this.showUserModal = true;
             },
@@ -103,7 +121,7 @@ export function createUserModule(getApiService) {
                     email: '',
                     firstname: '',
                     lastname: '',
-                    is_admin: 0
+                    role: 'member'
                 };
             },
 
@@ -135,8 +153,8 @@ export function createUserModule(getApiService) {
                     return false;
                 }
 
-                // Password strength check (minimum 6 characters)
-                if (this.userFormData.password && this.userFormData.password.length < 6) {
+                // Password strength check (minimum 8 characters)
+                if (this.userFormData.password && this.userFormData.password.length < 8) {
                     this.showToast(this.t('passwordTooShort'));
                     return false;
                 }
@@ -170,7 +188,8 @@ export function createUserModule(getApiService) {
                             this.userFormData.password,
                             null,
                             null,
-                            this.userFormData.is_admin
+                            undefined,
+                            this.userFormData.role
                         );
                         this.showToast(this.t('userUpdated'));
                         await this.loadUsers(); // Reload user list
@@ -182,7 +201,7 @@ export function createUserModule(getApiService) {
                             this.userFormData.email,
                             this.userFormData.firstname,
                             this.userFormData.lastname,
-                            this.userFormData.is_admin
+                            this.userFormData.role
                         );
                         this.showToast(this.t('userCreated'));
                         await this.loadUsers(); // Reload user list
@@ -201,6 +220,31 @@ export function createUserModule(getApiService) {
              */
             isLocked(user) {
                 return !!user.locked_until && new Date(String(user.locked_until).replace(' ', 'T')) > new Date();
+            },
+
+            /**
+             * Closes every session of a user, or of the logged-in user ("sign out everywhere"):
+             * this browser stays signed in (the API renews its session cookie)
+             * @param {Object} [user] - User of the Users tab (administrators); the logged-in user by default
+             * @returns {Promise<void>}
+             */
+            async signOutEverywhere(user = null) {
+                const own = !user || Number(user.id) === Number(this.currentUser?.id);
+                const params = { username: user?.username };
+                const closed = await this.askConfirm({
+                    title: this.t(own ? 'signOutEverywhere' : 'signOutUser'),
+                    message: this.t(own ? 'signOutEverywhereConfirm' : 'signOutUserConfirm', params),
+                    warning: this.t(own ? 'signOutEverywhereWarning' : 'signOutUserWarning'),
+                    confirmLabel: this.t(own ? 'signOutEverywhere' : 'signOutUser'),
+                    icon: 'logout',
+                    danger: true,
+                    action: async () => {
+                        await getApiService().signOutEverywhere(own ? null : user.id);
+                    }
+                });
+                if (closed) {
+                    this.showToast(this.t(own ? 'signOutEverywhereDone' : 'signOutUserDone', params));
+                }
             },
 
             /**

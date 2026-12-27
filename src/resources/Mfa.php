@@ -31,6 +31,7 @@ use Carbure\Lib\Db;
 use Carbure\Lib\Jwt;
 use Carbure\Lib\Logger;
 use Carbure\Lib\MfaChallenge;
+use Carbure\Lib\Schema;
 use Carbure\Lib\Totp;
 use Error;
 
@@ -49,12 +50,6 @@ final class Mfa {
     private const ISSUER = 'Carbure';
 
     /**
-     * Whether the tables of the two-factor authentication exist (migration
-     * 2026-10-24_user_mfa), checked once per request; null until checked
-     */
-    private static ?bool $available = null;
-
-    /**
      * Whether the tables of the two-factor authentication exist. Until the migration is
      * applied, the second factor is not asked (the administrator must still be able to log
      * in to apply it from the portal banner).
@@ -63,12 +58,7 @@ final class Mfa {
      */
     public static function available(): bool
     {
-        if (self::$available === null) {
-            $row = Db::queryOne("SELECT COUNT(*) AS found FROM information_schema.TABLES
-                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'user_mfa'", "");
-            self::$available = (int)($row['found'] ?? 0) > 0;
-        }
-        return self::$available;
+        return Schema::hasTable('user_mfa');
     }
 
     /**
@@ -123,12 +113,14 @@ final class Mfa {
      * @param string                    $code      The code of the authenticator app (6 digits), or a recovery code
      * @param bool|int|string|null      $trust     Trust this browser for 6 months: true, "true", 1...
      * @param array<string, mixed>|null $device    The device to register ('name', 'token', optional 'platform', 'model', 'os_version', 'app_version'), as POST /user/login
+     * @param bool|int|string|null      $cookie    The session is kept in the cookie of the portal, as POST /user/login
      * @return array<string, mixed> The session (exp, sub, iat, token, as POST /user/login), and
      *               recovery_codes when the authenticator was registered at this step
      * @throws Error If the challenge expired (403), the code is wrong (401) or the account is locked (423)
      */
     #[ApiRoute('/user/login/mfa', method: 'POST', public: true, changes: [])]
-    public static function login(string $mfa_token, string $code, bool|int|string|null $trust = false, ?array $device = null): array
+    public static function login(string $mfa_token, string $code, bool|int|string|null $trust = false, ?array $device = null,
+        bool|int|string|null $cookie = null): array
     {
         $user = self::challengedUser($mfa_token);
         User::checkNotLocked($user);
@@ -142,7 +134,7 @@ final class Mfa {
         if (filter_var($trust, FILTER_VALIDATE_BOOLEAN)) {
             TrustedBrowser::trust($userId);
         }
-        $session = User::completeLogin($user, $device);
+        $session = User::completeLogin($user, $device, filter_var($cookie, FILTER_VALIDATE_BOOLEAN));
         return $recoveryCodes ? $session + ['recovery_codes' => $recoveryCodes] : $session;
     }
 
@@ -179,7 +171,7 @@ final class Mfa {
      * @return array{secret: string, otpauth: string} The secret (base32) and its URI
      * @throws Error If the migration is not applied (409) or the second factor is already enabled (409)
      */
-    #[ApiRoute('/user/mfa/setup', method: 'POST', changes: [])]
+    #[ApiRoute('/user/mfa/setup', method: 'POST', changes: [], self: true)]
     public static function setup(): array
     {
         self::requireAvailable();
@@ -199,7 +191,7 @@ final class Mfa {
      * @return array{enabled: bool, recovery_codes: list<string>} The recovery codes, shown once
      * @throws Error If no registration was started (409) or the code is wrong (400)
      */
-    #[ApiRoute('/user/mfa/enable', method: 'POST', changes: [])]
+    #[ApiRoute('/user/mfa/enable', method: 'POST', changes: [], self: true)]
     public static function enable(string $code): array
     {
         self::requireAvailable();
@@ -225,7 +217,7 @@ final class Mfa {
      * @return array{enabled: bool} enabled (false)
      * @throws Error If it is not enabled (409) or the code is wrong (400)
      */
-    #[ApiRoute('/user/mfa', method: 'DELETE', changes: [])]
+    #[ApiRoute('/user/mfa', method: 'DELETE', changes: [], self: true)]
     public static function disable(string $code): array
     {
         $userId = self::requireEnabledCode($code, true);
@@ -241,7 +233,7 @@ final class Mfa {
      * @return array{recovery_codes: list<string>} The recovery codes, shown once
      * @throws Error If it is not enabled (409) or the code is wrong (400)
      */
-    #[ApiRoute('/user/mfa/recovery-codes', method: 'POST', changes: [])]
+    #[ApiRoute('/user/mfa/recovery-codes', method: 'POST', changes: [], self: true)]
     public static function renewRecoveryCodes(string $code): array
     {
         $userId = self::requireEnabledCode($code, false);
@@ -291,7 +283,7 @@ final class Mfa {
      */
     private static function challenge(array $user, ?array $state): array
     {
-        $challenge = MfaChallenge::create((int)$user['id']);
+        $challenge = MfaChallenge::create((int)$user['id'], null, isset($user['tokens_valid_after']) ? (int)$user['tokens_valid_after'] : null);
         $result = ['mfa' => $state !== null ? 'verify' : 'enroll', 'mfa_token' => $challenge['token'], 'exp' => $challenge['exp']];
         if ($state === null) {
             // A new secret at each challenge, never the one of a registration already
@@ -331,17 +323,20 @@ final class Mfa {
     }
 
     /**
-     * The user of a challenge.
+     * The user of a challenge, unless his sessions were revoked since it was issued
+     * (password change, "sign out everywhere": the login must start again).
      *
      * @param string $token The challenge
      * @return array<string, mixed> The user row
-     * @throws Error If the challenge is not valid or expired (403)
+     * @throws Error If the challenge is not valid, expired or revoked (403)
      */
     private static function challengedUser(string $token): array
     {
         $userId = MfaChallenge::userId($token);
         $user = $userId === null ? null : Db::queryOne("SELECT * FROM users WHERE id = ?", "i", $userId);
-        if ($user === null || !self::available()) {
+        $revoked = $user !== null && isset($user['tokens_valid_after'])
+            && (int)MfaChallenge::issuedAt($token) <= (int)$user['tokens_valid_after'];
+        if ($user === null || $revoked || !self::available()) {
             throw new ApiError("The login has expired: log in again", 403, 'mfa_login_expired');
         }
         return $user;
@@ -544,7 +539,7 @@ final class Mfa {
     private static function requireAvailable(): void
     {
         if (!self::available()) {
-            throw new Error("Apply the pending database migrations first: two-factor authentication is not available yet", 409);
+            throw new ApiError("Apply the pending database migrations first: two-factor authentication is not available yet", 409, 'migration_pending');
         }
     }
 }

@@ -15,7 +15,8 @@
  * connections and accounts (their credentials live in woob), budget alerts sent, the
  * budget thresholds of the users. The insight alerts are saved (insight_alerts): those of
  * a user unknown on the instance are dropped, and an imported insight without its alerts
- * keeps the alerts of its id (those of the insights no longer there are dropped).
+ * keeps the alerts of its id (those of the insights no longer there are dropped). The
+ * balance alerts are saved too (balance_alerts), under the same rule for the users.
  *
  * @author     Ludovic Toinel
  * @copyright  2026 Carbure App
@@ -45,7 +46,7 @@ final class BackupData {
      * before it): table, primary key (its columns separated by commas), and type of each column.
      *
      * Types: int:<max>, string:<max length> (may be empty), name:<max length> (not
-     * empty), enum:<a|b>, decimal (10,2; decimal:<n> = n digits before the point), date (Y-m-d), datetime (Y-m-d H:i:s), bool (bool:<0|1> = its value when missing),
+     * empty), account:<max length> (an account number, empty when missing), enum:<a|b>, decimal (10,2; decimal:<n> = n digits before the point), date (Y-m-d), datetime (Y-m-d H:i:s), bool (bool:<0|1> = its value when missing),
      * user (username; none or unknown here: the administrator who imports, kept none with
      * ?user); a leading ? accepts null. drop_unknown_users: the rows of a user unknown
      * here are not imported (instead of going to the administrator who imports).
@@ -65,6 +66,20 @@ final class BackupData {
             'columns' => ['id' => 'int:4294967295', 'keyword' => 'name:60', 'category' => 'int:255', 'notify' => 'bool',
                 // Added with the migration 2026-11-05_rule_amount: any amount in an older backup
                 'amount' => '?decimal'],
+        ],
+        // Added with the migration 2026-11-29_category_rule: the rules with conditions. An older
+        // backup only has the keyword rules (rules): they become rules with conditions
+        'category_rules' => [
+            'table' => 'category_rule',
+            'key' => 'id',
+            'columns' => ['id' => 'int:4294967295', 'position' => 'int:4294967295', 'category' => 'int:255', 'notify' => 'bool',
+                'match_mode' => 'enum:all|any', 'enabled' => 'bool:1', 'created_at' => 'datetime', 'updated_at' => 'datetime'],
+        ],
+        'rule_conditions' => [
+            'table' => 'category_rule_condition',
+            'key' => 'id',
+            'columns' => ['id' => 'int:4294967295', 'rule' => 'int:4294967295', 'field' => 'enum:label|amount|direction',
+                'operator' => 'enum:contains|starts_with|ends_with|equals|not_contains|=|<>|<|<=|>|>=', 'value' => 'name:60'],
         ],
         'budgets' => [
             'table' => 'budget',
@@ -106,8 +121,10 @@ final class BackupData {
         ],
         'deleted_transactions' => [
             'table' => 'bank_transaction_deleted',
-            'key' => 'uuid',
-            'columns' => ['uuid' => 'name:32', 'deleted_at' => 'datetime', 'user_id' => '?user'],
+            'key' => 'uuid,account_number',
+            'columns' => ['uuid' => 'name:32', 'deleted_at' => 'datetime', 'user_id' => '?user',
+                // Added with the migration 2026-11-25_transaction_account: deleted on every account in an older backup
+                'account_number' => 'account:100'],
         ],
         'tags' => [
             'table' => 'tag',
@@ -119,6 +136,15 @@ final class BackupData {
             'table' => 'transaction_tag',
             'key' => 'transaction_id,tag_id',
             'columns' => ['transaction_id' => 'int:' . PHP_INT_MAX, 'tag_id' => 'int:4294967295'],
+        ],
+        // Added with the migration 2026-12-18_balance_alert: the balance alerts of each user. The
+        // account may not be followed here yet: the alert then waits for it
+        'balance_alerts' => [
+            'table' => 'balance_alert',
+            'key' => 'user_id,account_number,bank_name,direction',
+            'columns' => ['user_id' => 'user', 'account_number' => 'name:100', 'bank_name' => 'name:50', 'direction' => 'enum:above|below',
+                'threshold' => 'decimal:13', 'triggered' => 'bool:0'],
+            'drop_unknown_users' => true,
         ],
     ];
 
@@ -147,7 +173,7 @@ final class BackupData {
         }
         $unknown = array_diff($asked, self::names());
         if ($unknown !== []) {
-            throw new Error("Unknown dataset: " . implode(', ', $unknown), 400);
+            throw new ApiError("Unknown dataset: " . implode(', ', $unknown), 400, 'backup_dataset_unknown', ['datasets' => implode(', ', $unknown)]);
         }
         return array_values(array_intersect(self::names(), $asked));
     }
@@ -208,10 +234,10 @@ final class BackupData {
     public static function validate(string $dataset, mixed $rows): array
     {
         if (!isset(self::DATASETS[$dataset])) {
-            throw new Error("Unknown dataset: $dataset", 400);
+            throw new ApiError("Unknown dataset: $dataset", 400, 'backup_dataset_unknown', ['datasets' => $dataset]);
         }
         if (!is_array($rows) || !array_is_list($rows)) {
-            throw new Error("$dataset: a list of rows is expected", 400);
+            throw new ApiError("$dataset: a list of rows is expected", 400, 'backup_dataset_invalid', ['dataset' => $dataset]);
         }
         $values = [];
         foreach ($rows as $index => $row) {
@@ -219,6 +245,19 @@ final class BackupData {
         }
         self::checkKeys($dataset, $values);
         return $values;
+    }
+
+    /**
+     * The error of a row of an imported file.
+     *
+     * @param string $dataset The dataset
+     * @param int    $number  The number of the row (from 1)
+     * @param string $cause   What is wrong in the row (English)
+     * @return ApiError
+     */
+    public static function rowError(string $dataset, int $number, string $cause): ApiError
+    {
+        return new ApiError("$dataset, row $number: $cause", 400, 'backup_row_invalid', ['dataset' => $dataset, 'row' => $number, 'cause' => $cause]);
     }
 
     /**
@@ -233,14 +272,14 @@ final class BackupData {
     private static function validateRow(string $dataset, int $number, mixed $row): array
     {
         if (!is_array($row)) {
-            throw new Error("$dataset, row $number: an object is expected", 400);
+            throw self::rowError($dataset, $number, "an object is expected");
         }
         $values = [];
         foreach (self::DATASETS[$dataset]['columns'] as $column => $type) {
             try {
                 $values[] = self::value($type, $row[$column] ?? null);
             } catch (InvalidArgumentException $e) {
-                throw new Error("$dataset, row $number: invalid $column (" . $e->getMessage() . ")", 400);
+                throw self::rowError($dataset, $number, "invalid $column (" . $e->getMessage() . ")");
             }
         }
         return $values;
@@ -261,7 +300,8 @@ final class BackupData {
         $keys = array_map(fn(array $row): string => implode(',', array_map(fn(int $position): string => (string)$row[$position], $positions)), $values);
         $repeated = array_keys(array_filter(array_count_values(array_map('strval', $keys)), fn(int $count): bool => $count > 1));
         if ($repeated !== []) {
-            throw new Error("$dataset: repeated " . self::DATASETS[$dataset]['key'] . ": " . implode(', ', array_slice($repeated, 0, 5)), 400);
+            $keys = self::DATASETS[$dataset]['key'] . ": " . implode(', ', array_slice($repeated, 0, 5));
+            throw new ApiError("$dataset: repeated $keys", 400, 'backup_keys_repeated', ['dataset' => $dataset, 'keys' => $keys]);
         }
     }
 
@@ -314,6 +354,8 @@ final class BackupData {
             // int:<max>[:<default>] = the default is the value of a column missing from an older backup
             'int' => fn(mixed $value, string $argument): int => self::integerOrDefault($value, $argument),
             'string' => fn(mixed $value, string $max): string => self::text($value, (int)$max, 0),
+            // account:<max> = an account number, none ("") when the column is missing from an older backup
+            'account' => fn(mixed $value, string $max): string => self::text($value ?? '', (int)$max, 0),
             'name' => fn(mixed $value, string $max): string => self::text($value, (int)$max, 1),
             'enum' => fn(mixed $value, string $choices): string => self::choice($value, explode('|', $choices)),
             'decimal' => fn(mixed $value, string $digits): string => self::decimal($value, $digits === '' ? 8 : (int)$digits),

@@ -42,8 +42,9 @@ CREATE TABLE `bank_account` (
   `account_number` varchar(100) NOT NULL,
   `label` varchar(100) DEFAULT NULL COMMENT 'Name given to the account',
   `owner` varchar(100) DEFAULT NULL COMMENT 'Who the account belongs to (free text, NULL: not set)',
-  `balance` decimal(12,2) DEFAULT NULL COMMENT 'Balance given by the bank at the last synchronization (NULL: unknown)',
-  `balance_at` datetime DEFAULT NULL COMMENT 'Date of this balance',
+  `balance` decimal(15,2) DEFAULT NULL COMMENT 'Balance given by the bank at the last synchronization that read it',
+  `balance_currency` char(3) DEFAULT NULL COMMENT 'ISO 4217 currency of the balance',
+  `balance_at` datetime DEFAULT NULL COMMENT 'When the balance was read',
   `in_balances` tinyint(1) NOT NULL DEFAULT 1 COMMENT 'Shown in the Balances tab',
   `account_type` smallint DEFAULT NULL COMMENT 'Type given by the bank at the last synchronization (woob: 1 = checking, NULL: unknown)',
   `user_id` int(10) unsigned NOT NULL,
@@ -87,7 +88,7 @@ CREATE TABLE `bank_transaction` (
   `pointed` tinyint(1) NOT NULL DEFAULT 0 COMMENT 'Pointed status for thjs transaction',
   `user` int(10) unsigned NOT NULL COMMENT 'The user of this transaction',
   PRIMARY KEY (`id`),
-  UNIQUE KEY `unique_uuid` (`uuid`),
+  UNIQUE KEY `unique_uuid_account` (`uuid`,`account_number`),
   KEY `transaction_category` (`category`),
   KEY `transaction_user` (`user`),
   KEY `transaction_date` (`date`),
@@ -123,13 +124,15 @@ CREATE TABLE `transaction_tag` (
 
 -- --------------------------------------------------------
 -- Table `bank_transaction_deleted`: transactions deleted by a user, skipped by the
--- synchronization and the import of a file (same UUID)
+-- synchronization and the import of a file (same UUID on the same account; an empty
+-- account_number, deleted before the accounts were told apart: on every account)
 
 CREATE TABLE `bank_transaction_deleted` (
   `uuid` varchar(32) NOT NULL COMMENT 'UUID of the deleted transaction',
+  `account_number` varchar(100) NOT NULL DEFAULT '' COMMENT 'Account number of the deleted transaction (empty: unknown, every account)',
   `deleted_at` timestamp NOT NULL DEFAULT current_timestamp() COMMENT 'Date of the deletion',
   `user_id` int(10) unsigned DEFAULT NULL COMMENT 'User who deleted it',
-  PRIMARY KEY (`uuid`),
+  PRIMARY KEY (`uuid`,`account_number`),
   KEY `fk_transaction_deleted_user` (`user_id`),
   CONSTRAINT `fk_transaction_deleted_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -164,6 +167,39 @@ CREATE TABLE `bank_transaction_category_keyword` (
   UNIQUE KEY `keyword` (`keyword`, `amount_key`),
   KEY `keyword_category` (`category`),
   CONSTRAINT `fk_keyword_category` FOREIGN KEY (`category`) REFERENCES `bank_transaction_category` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- --------------------------------------------------------
+-- Tables `category_rule` and `category_rule_condition`: categorization rules with
+-- conditions on the label, the absolute amount and the direction, tried in the order of
+-- their position (the first matching rule wins). `bank_transaction_category_keyword`
+-- holds a copy of the simple rules (label contains [+ amount =]), rewritten by the server
+-- after each change, for older versions and the insights.
+
+CREATE TABLE `category_rule` (
+  `id` int(10) unsigned NOT NULL AUTO_INCREMENT,
+  `position` int(10) unsigned NOT NULL DEFAULT 0 COMMENT 'Order in which the rules are tried (then id): the first matching rule wins',
+  `category` tinyint(3) unsigned NOT NULL COMMENT 'Category given to the transactions matched',
+  `notify` tinyint(1) NOT NULL DEFAULT 0 COMMENT 'Push to the household when a new transaction matches',
+  `match_mode` enum('all','any') NOT NULL DEFAULT 'all' COMMENT 'all: every condition must match; any: at least one',
+  `enabled` tinyint(1) NOT NULL DEFAULT 1 COMMENT '0: the rule is kept but never applied',
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `category_rule_position` (`position`),
+  KEY `category_rule_category` (`category`),
+  CONSTRAINT `fk_category_rule_category` FOREIGN KEY (`category`) REFERENCES `bank_transaction_category` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Categorization rules with conditions';
+
+CREATE TABLE `category_rule_condition` (
+  `id` int(10) unsigned NOT NULL AUTO_INCREMENT,
+  `rule` int(10) unsigned NOT NULL,
+  `field` enum('label','amount','direction') NOT NULL COMMENT 'What is tested on the transaction',
+  `operator` enum('contains','starts_with','ends_with','equals','not_contains','=','<>','<','<=','>','>=') NOT NULL,
+  `value` varchar(60) NOT NULL COMMENT 'Label text in upper case, absolute amount (10.50) or direction (debit, credit)',
+  PRIMARY KEY (`id`),
+  KEY `category_rule_condition_rule` (`rule`),
+  CONSTRAINT `fk_category_rule_condition_rule` FOREIGN KEY (`rule`) REFERENCES `category_rule` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------
@@ -232,7 +268,7 @@ CREATE TABLE `users` (
   `firstname` varchar(50) DEFAULT NULL,
   `lastname` varchar(50) DEFAULT NULL,
   `email` varchar(50) DEFAULT NULL,
-  `is_admin` tinyint(1) NOT NULL DEFAULT 0,
+  `role` varchar(10) NOT NULL DEFAULT 'member' COMMENT 'admin, member or viewer (read-only)',
   `language` varchar(5) NOT NULL DEFAULT 'fr',
   `theme` varchar(10) NOT NULL DEFAULT 'system' COMMENT 'Display theme of the portal: system, light or dark',
   `alert_threshold` decimal(10,2) DEFAULT NULL,
@@ -242,6 +278,7 @@ CREATE TABLE `users` (
   `last_login` datetime DEFAULT NULL,
   `failed_logins` tinyint(3) unsigned NOT NULL DEFAULT 0,
   `locked_until` datetime DEFAULT NULL,
+  `tokens_valid_after` int(10) unsigned DEFAULT NULL COMMENT 'Sessions revoked up to this time (Unix seconds): the JWTs issued until then are refused',
   PRIMARY KEY (`id`),
   UNIQUE KEY `username` (`username`),
   UNIQUE KEY `email` (`email`),
@@ -363,6 +400,21 @@ CREATE TABLE `insight_alert` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------
+-- Table `balance_alert`: alert of a user when the balance of a followed account goes below
+-- or above his threshold, once per crossing (armed again when the balance comes back)
+
+CREATE TABLE `balance_alert` (
+  `user_id` int(10) unsigned NOT NULL,
+  `account_number` varchar(100) NOT NULL,
+  `bank_name` varchar(50) NOT NULL,
+  `direction` enum('above','below') NOT NULL COMMENT 'Alert when the balance goes above or below the threshold',
+  `threshold` decimal(15,2) NOT NULL COMMENT 'Amount compared with the balance (negative: an overdraft)',
+  `triggered` tinyint(1) NOT NULL DEFAULT 0 COMMENT 'Alerted, the balance still beyond the threshold (0: armed)',
+  PRIMARY KEY (`user_id`, `account_number`, `bank_name`, `direction`),
+  CONSTRAINT `fk_balance_alert_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- --------------------------------------------------------
 -- Table `data_change`: change markers of the household data, one version per kind of
 -- data bumped by every write, so that the clients reload only what changed (GET /changes)
 
@@ -439,7 +491,14 @@ INSERT IGNORE INTO `schema_migrations` (`version`) VALUES
 ('2026-11-05_rule_amount'),
 ('2026-11-06_budget_note'),
 ('2026-11-07_insight_position'),
-('2026-11-19_transaction_comment');
+('2026-11-19_transaction_comment'),
+('2026-11-25_transaction_account'),
+('2026-11-27_user_tokens_valid_after'),
+('2026-11-28_user_role'),
+('2026-11-29_category_rule'),
+('2026-12-18_user_drop_is_admin'),
+('2026-12-18_bank_account_balance'),
+('2026-12-18_balance_alert');
 
 SET FOREIGN_KEY_CHECKS = 1;
 COMMIT;

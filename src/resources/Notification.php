@@ -8,7 +8,7 @@
  * service Carbure Push: API key of the configuration file) and email to the address of
  * his profile (SMTP server of the configuration file). Without a
  * choice, a kind is pushed and not emailed (table user_notification, no row), except
- * the budget and insight alerts, off on every channel (opt-in).
+ * the budget, insight and balance alerts, off on every channel (opt-in).
  *
  * @author     Ludovic Toinel
  * @copyright  2026 Carbure App
@@ -16,6 +16,7 @@
 
 namespace Carbure\Resources;
 
+use Carbure\Lib\ApiError;
 use Carbure\Lib\ApiRoute;
 use Carbure\Lib\Config;
 use Carbure\Lib\Db;
@@ -34,15 +35,17 @@ final class Notification {
      * Kinds of notification: result of a synchronization, new transaction matching a
      * rule marked "notify", large expense (alert threshold of the user), spending of a
      * budget over the budget threshold of the user (BudgetAlert), value of an insight above or
-     * below a threshold of the user (InsightAlert)
+     * below a threshold of the user (InsightAlert), new transaction whose label is a scam
+     * reported in ScamPrint (lab option), balance of an account below or above a threshold
+     * of the user (BalanceAlert)
      */
-    const KINDS = ['sync', 'rule', 'expense', 'budget', 'insight'];
+    const KINDS = ['sync', 'rule', 'expense', 'budget', 'insight', 'scam', 'balance'];
 
     /** Channels of a notification, and whether each one is on without a choice of the user */
     const DEFAULTS = ['push' => true, 'email' => false];
 
     /** Kinds off on every channel without a choice of the user (opt-in) */
-    const OPT_IN = ['budget', 'insight'];
+    const OPT_IN = ['budget', 'insight', 'balance'];
 
     /** Values of a channel accepted by PUT /user/notifications (JSON or query string) */
     private const FLAGS = ['true' => true, '1' => true, 'false' => false, '0' => false];
@@ -75,7 +78,7 @@ final class Notification {
      * settings of his alerts; the kinds, channels and settings not sent are kept.
      *
      * @param array<mixed>          $preferences     {kind: {push?, email?}}: kind sync, rule, expense,
-     *                                               budget or insight, each channel true, false, "true",
+     *                                               budget, insight, scam or balance, each channel true, false, "true",
      *                                               "false", 1 or 0 (optional)
      * @param int|float|string|null $budgetThreshold Percent of a budget whose spending alerts
      *                                               (kind budget): integer from 50 to 200 (optional)
@@ -95,7 +98,7 @@ final class Notification {
      * @throws Error If a kind, a channel, a value or a setting is not valid (400), or a
      *               setting is sent before its migration is applied (409)
      */
-    #[ApiRoute('/user/notifications', method: 'PUT', changes: [])]
+    #[ApiRoute('/user/notifications', method: 'PUT', changes: [], self: true)]
     public static function update(array $preferences = [], int|float|string|null $budgetThreshold = null,
         int|float|string|null $alertThreshold = null, int|string|null $budgetCategory = null,
         bool|int|string|null $budgetAll = null, ?array $budgetThresholds = null): array
@@ -170,7 +173,7 @@ final class Notification {
         }
         if (!BudgetAlert::thresholdsReady()) {
             if ($budgetCategory === null) {
-                throw new Error("Apply the pending database migrations first: the budget alert thresholds cannot be saved yet", 409);
+                throw new ApiError("Apply the pending database migrations first: the budget alert thresholds cannot be saved yet", 409, 'migration_pending');
             }
             return null;
         }
@@ -232,7 +235,7 @@ final class Notification {
             try {
                 Db::execute("UPDATE users SET $column = ? WHERE id = ?", $type . "i", $value, $userId);
             } catch (Exception $e) {
-                throw new Error("Apply the pending database migrations first: the settings of the alerts cannot be saved yet", 409);
+                throw new ApiError("Apply the pending database migrations first: the settings of the alerts cannot be saved yet", 409, 'migration_pending');
             }
         }
     }
@@ -273,7 +276,7 @@ final class Notification {
      * that fails is logged and does not stop the other one (nor the synchronization).
      *
      * @param int    $userId The user
-     * @param string $kind   sync, rule, expense, budget or insight
+     * @param string $kind   sync, rule, expense, budget, insight, scam or balance
      * @param string $title  Title (subject of the email)
      * @param string $body   Text
      * @param int    $badge  Badge of the app icon (push)

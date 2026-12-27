@@ -30,6 +30,7 @@ use Carbure\Lib\Db;
 use Carbure\Lib\Jwt;
 use Carbure\Lib\Logger;
 use Carbure\Lib\Messages;
+use Carbure\Lib\Schema;
 use Error;
 use Throwable;
 
@@ -45,11 +46,6 @@ final class InsightAlert {
     const MAX_THRESHOLD = 9999999999.99;
 
     /**
-     * Whether the table insight_alert exists (migration 2026-11-03_insight_alert), read once
-     */
-    private static ?bool $ready = null;
-
-    /**
      * Whether the alerts can be read and saved: the migration 2026-11-03_insight_alert is
      * applied. Read once per request.
      *
@@ -57,8 +53,7 @@ final class InsightAlert {
      */
     public static function ready(): bool
     {
-        return self::$ready ??= Db::queryOne("SELECT 1 FROM information_schema.TABLES
-            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'insight_alert'", "") !== null;
+        return Schema::hasTable('insight_alert');
     }
 
     /**
@@ -86,7 +81,7 @@ final class InsightAlert {
      * @throws Error If the insight is unknown (404) or disabled, the direction or the threshold
      *               is not valid (400), or the migration is not applied yet (409)
      */
-    #[ApiRoute('/insight/alert', method: 'PUT', changes: [])]
+    #[ApiRoute('/insight/alert', method: 'PUT', changes: [], self: true)]
     public static function set(int|string $insight, string $direction, int|float|string $threshold): array
     {
         $id = self::enabledInsight($insight);
@@ -110,7 +105,7 @@ final class InsightAlert {
      * @return bool True if removed
      * @throws Error If the user has no alert on this insight (404)
      */
-    #[ApiRoute('/insight/alert', method: 'DELETE', changes: [])]
+    #[ApiRoute('/insight/alert', method: 'DELETE', changes: [], self: true)]
     public static function delete(int|string $insight): bool
     {
         $removed = self::ready() && Db::execute("DELETE FROM insight_alert WHERE user_id = ? AND insight_id = ?", "ii",

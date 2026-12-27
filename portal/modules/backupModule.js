@@ -22,13 +22,16 @@ export const BACKUP_VERSION = 1;
 export const BACKUP_DATASETS = {
     categories: { icon: 'category', label: 'backupDatasetCategories' },
     rules: { icon: 'rule', label: 'backupDatasetRules' },
+    category_rules: { icon: 'account_tree', label: 'backupDatasetCategoryRules' },
+    rule_conditions: { icon: 'tune', label: 'backupDatasetRuleConditions' },
     budgets: { icon: 'savings', label: 'backupDatasetBudgets' },
     insights: { icon: 'insights', label: 'backupDatasetInsights' },
     insight_alerts: { icon: 'notifications_active', label: 'backupDatasetInsightAlerts' },
     transactions: { icon: 'receipt_long', label: 'backupDatasetTransactions' },
     deleted_transactions: { icon: 'delete_sweep', label: 'backupDatasetDeleted' },
     tags: { icon: 'sell', label: 'backupDatasetTags' },
-    transaction_tags: { icon: 'label', label: 'backupDatasetTransactionTags' }
+    transaction_tags: { icon: 'label', label: 'backupDatasetTransactionTags' },
+    balance_alerts: { icon: 'account_balance_wallet', label: 'backupDatasetBalanceAlerts' }
 };
 
 /** Files offered by the file picker */

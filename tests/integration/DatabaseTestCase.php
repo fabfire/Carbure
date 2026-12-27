@@ -3,8 +3,10 @@
 use Carbure\Lib\Config;
 use Carbure\Lib\Db;
 use Carbure\Lib\Jwt;
+use Carbure\Lib\Schema;
 use Carbure\Lib\Webservice;
 use Carbure\Resources\Changes;
+use Carbure\Resources\Rule;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -53,6 +55,8 @@ abstract class DatabaseTestCase extends TestCase
     {
         unset($_SERVER['HTTP_AUTHORIZATION'], $_SERVER['HTTP_X_SYNC_TOKEN'], $_SERVER['HTTP_ORIGIN'], $_SERVER['HTTP_HOST']);
         Jwt::actAs(null);
+        Jwt::forget();
+        Schema::forget();
     }
 
     /**
@@ -114,6 +118,43 @@ abstract class DatabaseTestCase extends TestCase
     }
 
     /**
+     * Rewrite the rules with conditions from bank_transaction_category_keyword, after a
+     * test wrote the keyword rules directly (as the migration 2026-11-29_category_rule).
+     */
+    protected function keywordsChanged()
+    {
+        Rule::fromKeywordTable(Db::getConnection());
+    }
+
+    /**
+     * Run a test without the tables of the migration 2026-11-29_category_rule (renamed meanwhile).
+     */
+    protected function withoutRuleTables(callable $test)
+    {
+        Db::query("RENAME TABLE category_rule_condition TO pending_rule_condition, category_rule TO pending_rule");
+        Schema::forget();
+        try {
+            $test();
+        } finally {
+            Db::query("RENAME TABLE pending_rule_condition TO category_rule_condition, pending_rule TO category_rule");
+            Schema::forget();
+        }
+    }
+
+    /** @var array<string, string> Hashes of the passwords of the data set, computed once per run */
+    private static array $passwordHashes = [];
+
+    /**
+     * Hash of a password of the data set. bcrypt is slow on purpose (cost 12 by default since
+     * PHP 8.4, about 4 times the cost 10 of PHP 8.2 and 8.3): hashed once, not before each test.
+     * The default algorithm and cost are kept, so a login does not rehash the password.
+     */
+    private static function passwordHash(string $password): string
+    {
+        return self::$passwordHashes[$password] ??= password_hash($password, PASSWORD_DEFAULT);
+    }
+
+    /**
      * Empty all the tables and insert the reference data set.
      */
     private function resetData()
@@ -121,17 +162,17 @@ abstract class DatabaseTestCase extends TestCase
         Db::query("SET FOREIGN_KEY_CHECKS=0");
         foreach (['bank_account', 'bank_backend', 'bank_transaction', 'bank_transaction_deleted', 'bank_transaction_category', 'bank_transaction_category_keyword',
                   'budget', 'budget_alert', 'budget_alert_threshold', 'budget_insight', 'devices', 'api_tokens', 'oauth_codes', 'oauth_clients', 'settings', 'user_notification', 'users',
-                  'user_mfa', 'mfa_recovery_code', 'mfa_trusted_browser', 'user_browser', 'data_change', 'tag', 'transaction_tag', 'insight_alert'] as $table) {
+                  'user_mfa', 'mfa_recovery_code', 'mfa_trusted_browser', 'user_browser', 'data_change', 'tag', 'transaction_tag', 'insight_alert', 'balance_alert', 'category_rule', 'category_rule_condition'] as $table) {
             Db::query("TRUNCATE TABLE `$table`");
         }
         Db::query("SET SESSION sql_mode = CONCAT(@@sql_mode, ',NO_AUTO_VALUE_ON_ZERO')");
 
         $legacy = hash('sha256', Config::get('password_salt') . 'legacypass');
-        Db::execute("INSERT INTO users (id, username, password, email, firstname, lastname, is_admin, language) VALUES
-            (1, 'admin', ?, 'admin@example.com', 'Ada', 'Admin', 1, 'fr'),
-            (2, 'user', ?, 'user@example.com', 'Ugo', 'User', 0, 'en'),
-            (3, 'legacy', ?, 'legacy@example.com', NULL, NULL, 0, 'fr')", "sss",
-            password_hash('adminpass', PASSWORD_DEFAULT), password_hash('userpass', PASSWORD_DEFAULT), $legacy);
+        Db::execute("INSERT INTO users (id, username, password, email, firstname, lastname, role, language) VALUES
+            (1, 'admin', ?, 'admin@example.com', 'Ada', 'Admin', 'admin', 'fr'),
+            (2, 'user', ?, 'user@example.com', 'Ugo', 'User', 'member', 'en'),
+            (3, 'legacy', ?, 'legacy@example.com', NULL, NULL, 'member', 'fr')", "sss",
+            self::passwordHash('adminpass'), self::passwordHash('userpass'), $legacy);
 
         Db::query("INSERT INTO bank_transaction_category (id, name, parent_category, type, icon, color) VALUES
             (0, 'Aucune', 0, 'HORS-BUDGET', 'help', 'grey'),
@@ -142,6 +183,7 @@ abstract class DatabaseTestCase extends TestCase
 
         Db::query("INSERT INTO bank_transaction_category_keyword (keyword, category) VALUES
             ('SUPERMARCHE', 2), ('EDF', 3), ('SALAIRE', 4)");
+        $this->keywordsChanged();
 
         Db::query("INSERT INTO bank_account (bank_name, account_number, user_id) VALUES
             ('bnp', '111', 1), ('bnp', '111', 2), ('bank', 'fail', 1)");

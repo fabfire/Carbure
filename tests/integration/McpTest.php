@@ -106,6 +106,37 @@ class McpTest extends DatabaseTestCase
         $this->assertNotEmpty($this->tool('list_rules'));
     }
 
+    public function testTrendsSeries()
+    {
+        // Data set: groceries 80 in Supermarché (2), sub-category of Alimentation (1, budget 200)
+        $series = $this->tool('get_trends', ['category_id' => 1, 'months' => 2]);
+        $this->assertEquals([['month' => date('Y-m', strtotime(date('Y-m-01') . ' -1 month')), 'amount' => 0, 'planned' => null],
+            ['month' => date('Y-m'), 'amount' => 80, 'planned' => 200]], $series);
+
+        $insight = $this->tool('get_insight_guide')['insights'][0];
+        $this->assertCount(12, $this->tool('get_trends', ['insight_id' => $insight['id']]));
+        // As long as in the portal
+        $this->assertCount(240, $this->tool('get_trends', ['category_id' => 1, 'months' => 240]));
+
+        $categories = $this->tool('get_trends', ['view' => 'categories', 'months' => 1]);
+        $this->assertEquals([['Alimentation', 80], ['Énergie', 50]], array_map(fn($row) => [$row['name'], $row['total']], $categories['categories']));
+        $this->assertSame(['Supermarché', 'Énergie'], array_column($this->tool('get_trends', ['view' => 'categories', 'months' => 1, 'level' => 'sub'])['categories'], 'name'));
+        $this->assertSame(['Salaire'], array_column($this->tool('get_trends', ['view' => 'categories', 'months' => 1, 'type' => 'CREDIT'])['categories'], 'name'));
+
+        $this->assertSame([], $this->tool('get_trends', ['view' => 'charts']));
+        Setting::set('trend_charts', '["c1","i' . $insight['id'] . '"]');
+        $this->assertSame([['category', 1], ['insight', $insight['id']]],
+            array_map(fn($chart) => [$chart['type'], $chart['id']], $this->tool('get_trends', ['view' => 'charts'])));
+
+        // Errors given to the agent
+        foreach ([[['category_id' => 1, 'insight_id' => 1], 'either'], [['category_id' => 99], 'Category not found'], [['insight_id' => 'x'], 'Invalid id'],
+            [['view' => 'graph'], 'Unknown view'], [['view' => 'categories', 'type' => 'debit'], 'Unknown type']] as [$arguments, $message]) {
+            $result = $this->rpc('tools/call', ['name' => 'get_trends', 'arguments' => $arguments])['result'];
+            $this->assertTrue($result['isError']);
+            $this->assertStringContainsString($message, $result['content'][0]['text']);
+        }
+    }
+
     /**
      * Add transactions to the data set: [date, label, amount, category, type, bank_name, account_number].
      */
@@ -365,9 +396,91 @@ class McpTest extends DatabaseTestCase
 
     public function testTokenInTheUrl()
     {
-        // For the agents that cannot send an Authorization header
+        // Deprecated: only once an administrator allows it
+        Mcp::updateSettings(null, true);
         unset($_SERVER['HTTP_AUTHORIZATION']);
         $response = json_decode(Mcp::handle('2.0', 'ping', 1, null, null, null, $this->token), true);
+        $this->assertArrayHasKey('result', $response);
+        $this->assertSame('Deprecation: @1795737600', Mcp::TOKEN_IN_URL_HEADERS[0]);
+        $this->assertStringContainsString('rel="deprecation"', Mcp::TOKEN_IN_URL_HEADERS[1]);
+    }
+
+    public function testTheTokenInTheUrlIsRefusedByDefault()
+    {
+        $this->assertSame(['enabled' => true, 'url_token' => false, 'url_token_last_used' => null], Mcp::settings());
+        unset($_SERVER['HTTP_AUTHORIZATION']);
+        try {
+            Mcp::handle('2.0', 'ping', 1, null, null, null, $this->token);
+            $this->fail('Accepted');
+        } catch (Error $e) {
+            $this->assertSame(401, $e->getCode());
+            $this->assertStringContainsString('The token in the URL is disabled', $e->getMessage());
+        }
+        // The administrators see that an agent still gives its token in the URL
+        $this->loginAs(self::ADMIN);
+        $this->assertSame(date('Y-m-d'), Mcp::settings()['url_token_last_used']);
+        // The token itself is not shown as used: it was refused (#564)
+        $hash = hash('sha256', $this->token);
+        $this->assertNull(Db::queryOne("SELECT last_used_at FROM api_tokens WHERE token_hash = ?", "s", $hash)['last_used_at']);
+    }
+
+    public function testAnUnknownTokenInTheUrlLeavesNoTrace()
+    {
+        unset($_SERVER['HTTP_AUTHORIZATION']);
+        try {
+            Mcp::handle('2.0', 'ping', 1, null, null, null, 'cbt_unknown');
+            $this->fail('Accepted');
+        } catch (Error $e) {
+            $this->assertSame('Unauthorized - Invalid or missing API token', $e->getMessage());
+        }
+        $this->assertNull(Mcp::settings()['url_token_last_used']);
+    }
+
+    public function testAnUnknownTokenInTheUrlIsNotRecordedWhenAllowed()
+    {
+        // Allowed: only a valid token tells the administrators that an agent uses the URL (#564)
+        Mcp::updateSettings(null, true);
+        unset($_SERVER['HTTP_AUTHORIZATION']);
+        try {
+            Mcp::handle('2.0', 'ping', 1, null, null, null, 'cbt_unknown');
+            $this->fail('Accepted');
+        } catch (Error $e) {
+            $this->assertSame(401, $e->getCode());
+        }
+        $this->loginAs(self::ADMIN);
+        $this->assertNull(Mcp::settings()['url_token_last_used']);
+    }
+
+    public function testTheSettingsAreChangedOneByOne()
+    {
+        $this->loginAs(self::ADMIN);
+        $this->assertTrue(Mcp::updateSettings(null, '1')['url_token']);
+        // The server state alone, as the portal sends it: the other setting is kept
+        $settings = Mcp::updateSettings(false);
+        $this->assertSame([false, true], [$settings['enabled'], $settings['url_token']]);
+        $this->assertFalse(Mcp::updateSettings(url_token: 'false')['url_token']);
+    }
+
+    public function testASessionOfThePortalIsRefusedInTheUrl()
+    {
+        // A JWT opens the whole API for 30 days: never in an URL
+        unset($_SERVER['HTTP_AUTHORIZATION']);
+        $jwt = Jwt::createJwt(self::USER)['token'];
+        try {
+            Mcp::handle('2.0', 'ping', 1, null, null, null, $jwt);
+            $this->fail('Accepted');
+        } catch (Error $e) {
+            $this->assertSame(401, $e->getCode());
+        }
+        // Still accepted in the Authorization header
+        $_SERVER['HTTP_AUTHORIZATION'] = "Bearer $jwt";
+        $this->assertArrayHasKey('result', json_decode(Mcp::handle('2.0', 'ping', 1), true));
+    }
+
+    public function testTheHeaderWinsOverTheUrl()
+    {
+        // No deprecated path taken when the header authenticates
+        $response = json_decode(Mcp::handle('2.0', 'ping', 1, null, null, null, 'cbt_unknown'), true);
         $this->assertArrayHasKey('result', $response);
     }
 

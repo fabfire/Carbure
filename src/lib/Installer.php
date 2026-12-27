@@ -14,6 +14,7 @@
 
 namespace Carbure\Lib;
 
+use Carbure\Resources\Rule;
 use InvalidArgumentException;
 use RuntimeException;
 use Throwable;
@@ -147,6 +148,8 @@ final class Installer {
                 $stmt->bind_param('si', $keyword, $category);
                 $stmt->execute();
             }
+            // The rules with conditions, from the keyword rules (sql/carbure.sql has both)
+            Rule::fromKeywordTable($db);
             $added = $insights ? $starter['insights'] : [];
             // The main insights only are shown at first, the others are offered by the + button
             $stmt = Db::prepareOn($db, "INSERT INTO budget_insight (name, color, icon, `sql`, enabled) VALUES (?, ?, ?, ?, ?)");
@@ -183,7 +186,37 @@ final class Installer {
      */
     public static function hasAdmin(mysqli $db): bool
     {
-        return Db::rowsOn($db, "SELECT id FROM users WHERE is_admin = 1 LIMIT 1")->num_rows > 0;
+        $admin = implode(' OR ', array_map(fn($column) => $column === 'role' ? "role = 'admin'" : "is_admin = 1", self::adminColumns($db)));
+        return Db::rowsOn($db, "SELECT id FROM users WHERE $admin LIMIT 1")->num_rows > 0;
+    }
+
+    /**
+     * Whether the roles are stored (migration 2026-11-28_user_role applied): before it,
+     * an administrator has users.is_admin = 1 (dropped by 2026-12-18_user_drop_is_admin).
+     *
+     * @param mysqli $db The connection
+     * @return bool True if the column users.role exists
+     */
+    private static function hasRole(mysqli $db): bool
+    {
+        return Db::rowsOn($db, "SHOW COLUMNS FROM users LIKE 'role'")->num_rows > 0;
+    }
+
+    /**
+     * Columns that make an administrator: role, and the former flag is_admin until the
+     * migration 2026-12-18_user_drop_is_admin (the installations before #634 wrote it
+     * alone, role left to member).
+     *
+     * @param mysqli $db The connection
+     * @return list<string> role and/or is_admin
+     */
+    private static function adminColumns(mysqli $db): array
+    {
+        $columns = self::hasRole($db) ? ['role'] : [];
+        if (Db::rowsOn($db, "SHOW COLUMNS FROM users LIKE 'is_admin'")->num_rows > 0) {
+            $columns[] = 'is_admin';
+        }
+        return $columns;
     }
 
     /**
@@ -209,7 +242,10 @@ final class Installer {
         $hash = password_hash($password, PASSWORD_DEFAULT);
         $email = $email === '' ? null : $email;
         $language = self::language($language);
-        $stmt = Db::prepareOn($db, "INSERT INTO users (username, password, email, is_admin, language) VALUES (?, ?, ?, 1, ?)");
+        $columns = self::adminColumns($db);
+        $values = array_map(fn($column) => $column === 'role' ? "'admin'" : "1", $columns);
+        $stmt = Db::prepareOn($db, "INSERT INTO users (username, password, email, " . implode(', ', $columns) . ", language)
+            VALUES (?, ?, ?, " . implode(', ', $values) . ", ?)");
         $stmt->bind_param('ssss', $username, $hash, $email, $language);
         $stmt->execute();
     }

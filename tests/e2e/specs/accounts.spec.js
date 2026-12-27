@@ -56,7 +56,7 @@ test('synchronizes one account', async ({ adminPage: page }) => {
     // (its accounts listed first, #43)
     await expect(commands).toHaveCount(3);
     await expect(commands.first()).toContainText("Woob command DEMO0000001@bnp:");
-    await expect(commands.first()).toContainText("bank list -b 'bnp' -f json -s id");
+    await expect(commands.first()).toContainText("bank list -b 'bnp' -f json -s id,balance,currency");
     await expect(commands.nth(1)).toContainText("bank coming 'DEMO0000001@bnp' --count");
     await expect(commands.nth(1)).not.toContainText('--logging');
 
@@ -100,8 +100,8 @@ test('synchronizes every account at once', async ({ adminPage: page }) => {
     await expect(account(page, 'DEMO0000001@bnp').locator('.account-sync-state')).toHaveText(tr('lastSync_OK'));
     await expect(account(page, 'fail@bank').locator('.account-sync-state')).toHaveText(tr('lastSync_ERROR'));
     await expect(page.getByRole('button', { name: tr('syncAllAccounts') })).toBeEnabled();
-    // At least one account failed: the update of the bank modules is offered below the log
-    await expect(page.locator('.sync-woob-help').getByRole('button', { name: tr('woobUpdateButton') })).toBeVisible();
+    // At least one account failed: updating the bank modules is advised below the log
+    await expect(page.locator('.sync-woob-help')).toContainText(tr('syncWoobUpdateHelp'));
 });
 
 test('reports a synchronization error', async ({ adminPage: page }) => {
@@ -113,17 +113,16 @@ test('reports a synchronization error', async ({ adminPage: page }) => {
     await expect(account(page, 'fail@bank').locator('.account-sync-state')).toHaveText(tr('lastSync_ERROR'));
 });
 
-test('offers to update the bank modules below the log of a failed synchronization', async ({ adminPage: page }) => {
+test('suggests updating the bank modules below the log of a failed synchronization', async ({ adminPage: page }) => {
     await openTab(page, tr('tabAccounts'));
     await account(page, 'fail@bank').getByRole('button', { name: tr('syncAccount') }).click();
     await expect(page.locator('.sync-status')).toContainText(tr('syncStatus_error'), { timeout: 15_000 });
 
-    // The log collapsed: right under its toggle, the button described by the help sentence
+    // The log collapsed: right under its toggle, the help sentence alone, the update stays in the panel header
     const help = page.locator('.sync-woob-help');
-    const update = help.getByRole('button', { name: tr('woobUpdateButton') });
     await expect(help).toContainText(tr('syncWoobUpdateHelp'));
-    await expect(update).toBeEnabled();
-    await expect(update).toHaveAccessibleDescription(tr('syncWoobUpdateHelp'));
+    await expect(help.getByRole('button')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: tr('woobUpdateButton') })).toHaveCount(1);
     const toggle = page.getByRole('button', { name: tr('syncShowLog') });
     expect(await toggle.evaluate(el => el.nextElementSibling?.classList.contains('sync-woob-help'))).toBe(true);
 
@@ -132,16 +131,7 @@ test('offers to update the bank modules below the log of a failed synchronizatio
     await expect(page.locator('.sync-log')).toBeVisible();
     expect(await page.locator('.sync-log').evaluate(el => el.nextElementSibling?.classList.contains('sync-woob-help'))).toBe(true);
 
-    // Opens the update of the bank modules, from the keyboard
-    await update.focus();
-    await page.keyboard.press('Enter');
-    const modal = page.getByRole('dialog', { name: tr('woobUpdateTitle') });
-    await expect(modal).toBeVisible();
-    await expect(modal.getByRole('button', { name: tr('woobTrustAndUpdate') })).toBeVisible();
-    await page.keyboard.press('Escape');
-    await expect(modal).toHaveCount(0);
-
-    // Synchronization started again: not offered while it runs nor once it succeeds
+    // Synchronization started again: not shown while it runs nor once it succeeds
     await account(page, 'DEMO0000001@bnp').getByRole('button', { name: tr('syncAccount') }).click();
     await expect(page.locator('.sync-status')).toContainText(tr('syncStatus_success'), { timeout: 15_000 });
     await expect(help).toHaveCount(0);
@@ -453,6 +443,42 @@ test('renames a connected bank', async ({ adminPage: page }) => {
     await expect(connection.locator('.account-name')).toHaveText('BNP Paribas');
 });
 
+test('edits the credentials of a connected bank, keeping it and its accounts (#532)', async ({ adminPage: page }) => {
+    // The file of the banks woob reads: bnp with credentials encrypted with a lost key
+    const backends = woobFile('carbure-fake-woob-backends');
+    const lost = '[bnp]\n_module = bnp\nlogin = `"${CARBURE_SECRET_TOOL:-carbure-secret}" v1:AAAA`\n\n[cic_pro]\n_module = cic\nlogin = jdoe\n';
+    fs.writeFileSync(backends, lost, { mode: 0o600 });
+    await openTab(page, tr('tabAccounts'));
+    const connection = page.locator('.bank-connection').filter({ has: page.locator('code', { hasText: /^bnp$/ }) });
+    await connection.getByRole('button', { name: tr('editBankCredentialsOf', { bank: 'BNP Paribas (bnp)' }) }).click();
+
+    // The settings of its module, all asked again, none shown; no other bank to choose
+    const modal = page.getByRole('dialog', { name: tr('editBankCredentialsTitle', { bank: 'BNP Paribas (bnp)' }) });
+    await expect(modal.getByText(tr('editBankCredentialsHelp'))).toBeVisible();
+    await expect(modal.getByLabel(new RegExp(tr('connectBankModule')))).toHaveCount(0);
+    await expect(modal.getByLabel(tr('bankConnectionLabel'))).toHaveCount(0);
+    const setup = modal.locator('fieldset.bank-setup');
+    await expect(setup.getByLabel('Numéro client *')).toHaveValue('');
+    await expect(setup.getByLabel('Code secret *')).toHaveAttribute('type', 'password');
+
+    // Refused by the bank: the error in the modal, the previous credentials kept
+    await setup.getByLabel('Numéro client *').fill('wrong');
+    await setup.getByLabel('Code secret *').fill('123456');
+    await modal.getByRole('button', { name: tr('bankCredentialsSave') }).click();
+    await expect(setup.getByRole('alert')).toContainText('Identifiant ou mot de passe incorrect');
+    expect(fs.readFileSync(backends, 'utf8')).toBe(lost);
+
+    // Accepted: written in place of the previous ones, the bank and its accounts kept
+    await setup.getByLabel('Numéro client *').fill('12345678');
+    await modal.getByRole('button', { name: tr('bankCredentialsSave') }).click();
+    await expect(page.locator('.toast')).toHaveText(tr('bankCredentialsSaved'));
+    await expect(modal).toHaveCount(0);
+    expect(fs.readFileSync(backends, 'utf8')).toBe('[bnp]\n_module = bnp\nlogin = 12345678\npassword = 123456\nrotating_password = n\nwebsite = pp\n\n'
+        + '[cic_pro]\n_module = cic\nlogin = jdoe\n');
+    await expect(page.locator('.bank-connection')).toHaveCount(2);
+    await expect(account(page, 'DEMO0000001@bnp')).toBeVisible();
+});
+
 test('removes a connected bank, with its followed accounts', async ({ adminPage: page }) => {
     await openTab(page, tr('tabAccounts'));
     await expect(page.locator('.bank-connection')).toHaveCount(2);
@@ -594,4 +620,20 @@ test('the update of the bank modules is not offered to a user', async ({ userPag
     const headers = { Authorization: `Bearer ${(await login.json()).token}` };
     expect((await request.get('/api/bank/woob', { headers })).status()).toBe(403);
     expect((await request.get('/api/bank/woob/update', { headers })).status()).toBe(403);
+});
+
+test('an administrator is told that the bank credentials are stored in plaintext', async ({ adminPage: page, api }) => {
+    // No key in this instance: the state given with the woob repository
+    const status = await (await api.get('/api/bank/woob')).json();
+    expect(status.credentials.key).toBe(false);
+
+    await openTab(page, tr('tabAccounts'));
+    const notice = page.locator('.bank-credentials-notice');
+    if (status.credentials.clear > 0) {
+        await expect(notice).toContainText(tr('credentialsClear'));
+        await expect(notice.getByRole('link', { name: tr('credentialsLearnMore') })).toHaveAttribute('href', /chiffrement-des-identifiants-bancaires$/);
+    } else {
+        // No bank connected yet: nothing to encrypt, nothing to say
+        await expect(notice).toHaveCount(0);
+    }
 });

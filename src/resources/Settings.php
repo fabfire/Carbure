@@ -24,6 +24,7 @@ use Carbure\Lib\Db;
 use Carbure\Lib\Installer;
 use Carbure\Lib\Jwt;
 use Carbure\Lib\Logger;
+use Carbure\Lib\Mailer;
 use Carbure\Lib\Messages;
 use Carbure\Lib\PushRelay;
 use Carbure\Lib\Setting;
@@ -99,7 +100,8 @@ final class Settings {
      * The configuration file, by section (administrators).
      *
      * @return array<string, mixed> file (path in the instance), writable, sections [{name, settings:
-     *               [{key, value, set, secret, editable, kind, options?, min?, max?}]}]
+     *               [{key, value, set, secret, editable, kind, options?, min?, max?, default?}]}]
+     *               default: the value that applies when the setting is not set (Config::DEFAULTS)
      * @throws Exception If the file cannot be read
      */
     #[ApiRoute('/system/config', method: 'GET', admin: true)]
@@ -108,16 +110,17 @@ final class Settings {
         $file = self::file();
         $ini = @parse_ini_file($file, true, INI_SCANNER_RAW);
         if ($ini === false) {
-            throw new Exception("The configuration file cannot be read");
+            throw new ApiError("The configuration file cannot be read", 500, 'config_not_readable');
         }
 
         $sections = [];
         $seen = [];
+        $defaults = self::defaults($ini);
         foreach ($ini as $name => $settings) {
             $list = [];
             foreach ((array)$settings as $key => $value) {
                 if (!in_array($key, self::OBSOLETE, true)) {
-                    $list[] = self::describe($key, $value);
+                    $list[] = self::describe($key, $value, $defaults[$key] ?? null);
                     $seen[$key] = true;
                 }
             }
@@ -126,7 +129,7 @@ final class Settings {
         // Editable settings missing from the file: shown as not set
         foreach (self::EDITABLE as $key => $rule) {
             if (!isset($seen[$key])) {
-                $sections[self::SECTIONS[$key]][] = self::describe($key, null);
+                $sections[self::SECTIONS[$key]][] = self::describe($key, null, $defaults[$key] ?? null);
             }
         }
 
@@ -307,7 +310,8 @@ final class Settings {
     /**
      * Register the instance on the push service (Carbure Push) and save its API key in
      * the configuration file (administrators). With a key already, the key is renewed
-     * instead: the devices keep receiving the notifications. The key is never returned.
+     * instead: the devices keep receiving the notifications. If the push service no longer
+     * accepts it, the instance is registered again. The key is never returned.
      * The consent of the administrator is required for a registration, and for a renewal
      * when it was not given for the current relay; it is recorded
      * with its date and the relay.
@@ -327,12 +331,15 @@ final class Settings {
         $file = self::file();
         $ini = self::read($file);
         if (!is_writable($file)) {
-            throw new Exception("The configuration file cannot be written by the web server");
+            throw new ApiError("The configuration file cannot be written by the web server", 500, 'config_not_writable');
         }
         self::requirePushConsent(filter_var($consent, FILTER_VALIDATE_BOOLEAN));
 
-        $renewed = PushRelay::isConfigured();
-        $key = $renewed ? PushRelay::rotate() : PushRelay::register(self::instanceName());
+        // A key that the relay no longer accepts (the answer of a renewal was lost) cannot be
+        // renewed: the instance registers again
+        $key = PushRelay::isConfigured() ? PushRelay::rotate() : null;
+        $renewed = $key !== null;
+        $key ??= PushRelay::register(self::instanceName());
         self::write($file, Installer::setIni(self::addMissing($ini, 'push_api_key'), 'push_api_key', $key['api_key'], true));
         Config::set('push_api_key', $key['api_key']);
         Logger::warn("Push service API key " . ($renewed ? 'renewed' : 'registered') . " by user " . Jwt::getUserIdFromToken() . ": {$key['key_id']}");
@@ -426,10 +433,12 @@ final class Settings {
      * A setting as shown in the portal.
      *
      * @param string                     $key   The key
-     * @param string|array<string>|null $value The raw value (null: not in the file)
+     * @param string|array<string>|null $value   The raw value (null: not in the file)
+     * @param string|int|bool|null       $default Value when it is not set (null: none; never
+     *                                            sent for a secret)
      * @return array<string, mixed>
      */
-    private static function describe(string $key, string|array|null $value): array
+    private static function describe(string $key, string|array|null $value, string|int|bool|null $default = null): array
     {
         $rule = self::EDITABLE[$key] ?? null;
         $secret = in_array($key, self::SECRETS, true);
@@ -447,7 +456,23 @@ final class Settings {
                 $setting[$option] = $rule[$option];
             }
         }
+        if ($default !== null && !$secret) {
+            $setting['default'] = $default;
+        }
         return $setting;
+    }
+
+    /**
+     * Value of each setting when the file does not set it: Config::DEFAULTS, and the
+     * port of the SMTP server, which depends on the encryption of the file.
+     *
+     * @param array<mixed> $ini The file, by section (raw values)
+     * @return array<string, string|int|bool> The defaults, by key
+     */
+    private static function defaults(array $ini): array
+    {
+        $smtp = (array)($ini['smtp'] ?? []);
+        return Config::DEFAULTS + ['smtp_port' => Mailer::defaultPort((string)($smtp['smtp_encryption'] ?? ''))];
     }
 
     /**
@@ -565,7 +590,7 @@ final class Settings {
     {
         $ini = @file_get_contents($file);
         if ($ini === false) {
-            throw new Exception("The configuration file cannot be read");
+            throw new ApiError("The configuration file cannot be read", 500, 'config_not_readable');
         }
         return $ini;
     }
@@ -581,14 +606,14 @@ final class Settings {
     private static function write(string $file, string $ini): void
     {
         if (@parse_ini_string($ini, true, INI_SCANNER_RAW) === false) {
-            throw new Exception("The new configuration would not be valid");
+            throw new ApiError("The new configuration would not be valid", 500, 'config_invalid');
         }
         if (!is_writable($file)) {
-            throw new Exception("The configuration file cannot be written by the web server");
+            throw new ApiError("The configuration file cannot be written by the web server", 500, 'config_not_writable');
         }
         @copy($file, "$file.bak");
         if (@file_put_contents($file, $ini, LOCK_EX) === false) {
-            throw new Exception("The configuration file cannot be written by the web server");
+            throw new ApiError("The configuration file cannot be written by the web server", 500, 'config_not_writable');
         }
     }
 }

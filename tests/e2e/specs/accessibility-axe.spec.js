@@ -2,8 +2,7 @@
 // of axe-core on every screen, the reflow at 320 CSS px (1.4.10), the zoom at 200 %
 // (1.4.4) and the text spacing (1.4.12)
 const { test, expect, tr, openTab, currentMonth, offerBudgetCopy, clickMainTab, trustWoobRepository, chooseLanguage, asDemoInstance } = require('../fixtures');
-const { axeViolations, reflowProblems, clippedTexts, TEXT_SPACING, WCAG_TAGS } = require('../axe');
-const { AxeBuilder } = require('@axe-core/playwright');
+const { axeViolations, reflowProblems, clippedTexts, TEXT_SPACING } = require('../axe');
 
 test.describe.configure({ timeout: 180_000 });
 
@@ -13,7 +12,7 @@ test.beforeEach(async ({ page }) => {
 
 /** Tabs of the main navigation (administrators), then those of the Administration menu */
 const MAIN_TABS = ['tabTransactions', 'tabBudget', 'tabInsights', 'tabTrends', 'tabTags', 'tabRules', 'tabAccounts'];
-const ADMIN_TABS = ['tabUsers', 'tabCategories', 'tabSync', 'tabPush', 'tabAgents', 'tabLogs', 'tabSettings', 'tabBackup', 'tabPurge'];
+const ADMIN_TABS = ['tabUsers', 'tabDevices', 'tabCategories', 'tabSync', 'tabPush', 'tabAgents', 'tabLogs', 'tabSettings', 'tabBackup', 'tabPurge'];
 /** Tabs of a user who is not an administrator */
 const USER_TABS = ['tabTransactions', 'tabBudget', 'tabInsights', 'tabTrends', 'tabTags'];
 
@@ -77,6 +76,19 @@ test('axe: every tab of an administrator', async ({ adminPage: page }) => {
 
 test('axe: every tab of a user', async ({ userPage: page }) => {
     expect(await everyTab(page, USER_TABS, axeViolations)).toEqual([]);
+});
+
+test('axe: every tab of a read-only member, the detail of a transaction as text, at 320 CSS px too (#539)', async ({ viewerPage: page }) => {
+    const problems = await everyTab(page, USER_TABS, axeViolations);
+    await openTab(page, tr('tabTransactions'));
+    await page.locator('.transaction-item').first().getByRole('button', { name: new RegExp(tr('transactionDetail')) }).click();
+    await expect(page.getByRole('dialog', { name: tr('transactionDetail') })).toBeVisible();
+    problems.push(...await axeViolations(page, 'read-only transaction detail'));
+    await page.keyboard.press('Escape');
+
+    await page.setViewportSize({ width: 320, height: 256 });
+    problems.push(...await everyTab(page, USER_TABS, reflowProblems));
+    expect(problems).toEqual([]);
 });
 
 test('axe: the menus and the modals', async ({ adminPage: page, api }) => {
@@ -190,6 +202,18 @@ test('axe: the menus and the modals', async ({ adminPage: page, api }) => {
     await page.keyboard.press('Escape');
     await expect(rename).toHaveCount(0);
 
+    // The credentials of a connected bank typed again (#532): its settings, then an error of the bank
+    await page.getByRole('button', { name: tr('editBankCredentialsOf', { bank: 'BNP Paribas (bnp)' }) }).click();
+    const credentialsTitle = tr('editBankCredentialsTitle', { bank: 'BNP Paribas (bnp)' });
+    const credentials = page.getByRole('dialog', { name: credentialsTitle });
+    await expect(credentials.locator('fieldset.bank-setup input').first()).toBeVisible();
+    await expect(credentials.getByRole('button', { name: tr('bankCredentialsSave') })).toBeEnabled();
+    await credentials.getByRole('button', { name: tr('bankCredentialsSave') }).click();
+    await expect(credentials.locator('fieldset.bank-setup').getByRole('alert')).toBeVisible();
+    problems.push(...await axeViolations(page, credentialsTitle));
+    await page.keyboard.press('Escape');
+    await expect(credentials).toHaveCount(0);
+
     await page.locator('.account-item').filter({ hasText: 'fail@bank' }).getByRole('button', { name: tr('syncAccount') }).click();
     await expect(page.locator('.sync-status')).toContainText(tr('syncStatus_error'));
     await page.getByRole('button', { name: tr('syncShowLog') }).click();
@@ -258,6 +282,36 @@ test('axe: the notifications of the profile and the result of the test email', a
     expect(problems).toEqual([]);
 });
 
+test('axe: the rule editor with several conditions, at 320 CSS px and 200 % too (#530)', async ({ adminPage: page }) => {
+    const problems = [];
+    await showTab(page, 'tabRules');
+    await page.getByRole('button', { name: tr('addRuleTitle') }).click();
+    const modal = page.getByRole('dialog', { name: tr('addRuleTitle') });
+    const condition = number => modal.getByRole('group', { name: tr('ruleConditionNumber', { number }), exact: true });
+    await condition(1).getByLabel(tr('ruleConditionOperator')).selectOption('starts_with');
+    await condition(1).getByLabel(tr('ruleConditionValue')).fill('CB');
+    await modal.getByRole('button', { name: tr('ruleConditionAdd') }).click();
+    await condition(2).getByLabel(tr('ruleConditionField')).selectOption('amount');
+    await condition(2).getByLabel(tr('ruleConditionOperator')).selectOption('<');
+    await condition(2).getByLabel(tr('ruleConditionAmount', { currency: '€' })).fill('50');
+    await modal.getByRole('button', { name: tr('ruleConditionAdd') }).click();
+    await condition(3).getByLabel(tr('ruleConditionField')).selectOption('direction');
+    await expect(modal.locator('.rule-samples li')).toHaveCount(2);
+    problems.push(...await axeViolations(page, tr('addRuleTitle')));
+    for (const [width, height] of [[320, 256], [640, 400]]) {
+        await page.setViewportSize({ width, height });
+        problems.push(...await reflowProblems(page, `${tr('addRuleTitle')} (${width} px)`));
+        problems.push(...await clippedTexts(page, `${tr('addRuleTitle')} (${width} px)`));
+    }
+    await page.keyboard.press('Escape');
+    await expect(modal).toHaveCount(0);
+    // The list with its buttons to move and switch the rules
+    problems.push(...await reflowProblems(page, `${tr('tabRules')} (640 px)`));
+    await page.setViewportSize({ width: 320, height: 256 });
+    problems.push(...await reflowProblems(page, `${tr('tabRules')} (320 px)`));
+    expect(problems).toEqual([]);
+});
+
 test('axe: the import of a backup, its files, its confirmation, at 320 CSS px too', async ({ adminPage: page }) => {
     const problems = [];
     await showTab(page, 'tabBackup');
@@ -320,60 +374,18 @@ test('text spacing: no text cut with the spacing of WCAG 1.4.12', async ({ admin
     expect(await everyTab(page, [...MAIN_TABS, ...ADMIN_TABS], clippedTexts)).toEqual([]);
 });
 
-test('reflow: a failed synchronization at 320 CSS px, its update of the bank modules included', async ({ adminPage: page }) => {
+test('reflow: a failed synchronization at 320 CSS px, its advice to update the bank modules included', async ({ adminPage: page }) => {
     await openTab(page, tr('tabAccounts'));
     await page.locator('.account-item').filter({ hasText: 'fail@bank' }).getByRole('button', { name: tr('syncAccount') }).click();
     await expect(page.locator('.sync-status')).toContainText(tr('syncStatus_error'), { timeout: 15_000 });
     await page.getByRole('button', { name: tr('syncShowLog') }).click();
 
     await page.setViewportSize({ width: 320, height: 256 });
-    const update = page.locator('.sync-woob-help').getByRole('button', { name: tr('woobUpdateButton') });
-    await update.scrollIntoViewIfNeeded();
-    await expect(update).toBeVisible();
+    const help = page.locator('.sync-woob-help');
+    await help.scrollIntoViewIfNeeded();
+    await expect(help).toBeVisible();
     expect([...await reflowProblems(page, 'sync'), ...await clippedTexts(page, 'sync')]).toEqual([]);
     expect(await axeViolations(page, 'sync 320')).toEqual([]);
-});
-
-/**
- * Contrast violations inside Swagger UI, framed by the API tab. Its other rules are not
- * run: the markup of Swagger UI (a third-party bundle, swagger/vendor) nests buttons and
- * has small targets, which Carbure cannot change; its colors are fixed by swagger/carbure.css.
- * @param {import('@playwright/test').Page} page
- * @param {string} where - Name of the screen (for the report)
- * @returns {Promise<string[]>}
- */
-async function swaggerContrastProblems(page, where) {
-    const results = await new AxeBuilder({ page }).include('iframe.api-docs-frame').withRules(['color-contrast']).analyze();
-    return results.violations.flatMap(v => v.nodes.map(n => `${where}: ${v.id} ${n.target.join(' ')}: ${n.failureSummary.split('\n').slice(1).join(' ').trim()}`));
-}
-
-test('the API tab: axe, reflow at 320 CSS px, zoom at 200 % and text spacing', async ({ adminPage: page }) => {
-    // A test of its own: Swagger UI, framed by the tab, is long to load and to analyze
-    await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
-    await page.locator('.tabs').getByRole('button', { name: tr('tabAdministration'), exact: true }).click();
-    await page.getByRole('tab', { name: tr('tabApi'), exact: true }).click();
-    const swagger = page.frameLocator('iframe.api-docs-frame');
-    await expect(swagger.locator('.opblock').first()).toBeVisible({ timeout: 15_000 });
-    const where = tr('tabApi');
-    // The portal (the name of the frame checked apart), then the colors of Swagger UI
-    // in both themes of the portal
-    const results = await new AxeBuilder({ page }).withTags(WCAG_TAGS).exclude('iframe.api-docs-frame').analyze();
-    await expect(page.locator('iframe.api-docs-frame')).toHaveAccessibleName(tr('apiDocsFrameTitle'));
-    const problems = results.violations.flatMap(v => v.nodes.map(n => `${where}: ${v.id} ${n.target.join(' ')}`));
-    problems.push(...await swaggerContrastProblems(page, `${where} light`));
-    await page.locator('.header-user > button').first().click();
-    await expect(swagger.locator('html')).toHaveClass(/dark-mode/);
-    problems.push(...await swaggerContrastProblems(page, `${where} dark`));
-
-    await page.setViewportSize({ width: 320, height: 256 });
-    problems.push(...await reflowProblems(page, `${where} 320`), ...await clippedTexts(page, `${where} 320`));
-    await page.setViewportSize({ width: 640, height: 400 });
-    problems.push(...await reflowProblems(page, `${where} 200 %`), ...await clippedTexts(page, `${where} 200 %`));
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.addStyleTag({ content: TEXT_SPACING });
-    problems.push(...await clippedTexts(page, `${where} spacing`));
-
-    expect(problems).toEqual([]);
 });
 
 test('German, the longest texts: every tab at 320 CSS px and at 200 %, nothing cut', async ({ adminPage: page }) => {

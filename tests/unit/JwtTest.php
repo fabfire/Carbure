@@ -54,12 +54,23 @@ class JwtTest extends TestCase
         $this->assertFalse(Jwt::parseJwt($this->forge(['foo' => 'bar'])));
     }
 
-    public function testUserIdFromBearerHeader()
+    public function testATokenIsIssuedAfterTheLastRevocation()
     {
-        $_SERVER['HTTP_AUTHORIZATION'] = 'Bearer ' . Jwt::createJwt(7)['token'];
+        // Same second as the revocation, or a clock behind it: still issued after it
+        $this->assertSame(time() + 61, Jwt::createJwt(7, time() + 60)['iat']);
+        $this->assertEqualsWithDelta(time(), Jwt::createJwt(7, time() - 60)['iat'], 1);
+    }
 
-        $this->assertTrue(Jwt::checkAuthorization());
-        $this->assertSame(7, Jwt::getUserIdFromToken());
+    public function testTheBearerSchemeIsCaseInsensitive()
+    {
+        $token = Jwt::createJwt(42)['token'];
+        foreach (['Bearer', 'bearer', 'BEARER', 'bEaReR'] as $scheme) {
+            $_SERVER['HTTP_AUTHORIZATION'] = "$scheme $token";
+            $this->assertSame($token, Jwt::getTokenFromHeader(), $scheme);
+        }
+        // A bare token is still accepted
+        $_SERVER['HTTP_AUTHORIZATION'] = $token;
+        $this->assertSame($token, Jwt::getTokenFromHeader());
     }
 
     public function testMissingHeader()

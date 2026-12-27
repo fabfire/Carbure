@@ -21,6 +21,7 @@
 
 namespace Carbure\Resources;
 
+use Carbure\Lib\ApiError;
 use Carbure\Lib\ApiRoute;
 use Carbure\Lib\BackupData;
 use Carbure\Lib\Db;
@@ -28,7 +29,9 @@ use Carbure\Lib\Installer;
 use Carbure\Lib\Jwt;
 use Carbure\Lib\Logger;
 use Carbure\Lib\Migrator;
+use Carbure\Lib\RuleConditions;
 use Error;
+use RuntimeException;
 use Throwable;
 
 final class Backup {
@@ -39,6 +42,7 @@ final class Backup {
     private const CATEGORY_REFERENCES = [
         ['bank_transaction_category', 'parent_category', 'categories'],
         ['bank_transaction_category_keyword', 'category', 'rules'],
+        ['category_rule', 'category', 'category_rules'],
         ['budget', 'category', 'budgets'],
         ['bank_transaction', 'category', 'transactions'],
     ];
@@ -89,23 +93,29 @@ final class Backup {
     /**
      * Import datasets (administrators): the data of each dataset given is deleted and
      * replaced by its rows, in one transaction; the others are kept. A user unknown
-     * here (username of the backup) becomes the administrator who imports.
+     * here (username of the backup) becomes the administrator who imports. The pending
+     * migrations of the database are applied first (#568): a backup of an up-to-date
+     * database may hold rows that an older schema refuses (the same transaction deleted
+     * on two accounts before 2026-11-25_transaction_account).
      *
      * @param array<mixed> $datasets The rows of each dataset: {categories: [...], transactions: [...]}
      * @return array{imported: array<string, int>} Number of rows written by dataset
-     * @throws Error 400 If a dataset or a row is invalid, or the data would refer to missing categories (nothing changed)
+     * @throws Error 400 If a dataset or a row is invalid, or the data would refer to missing categories (nothing changed);
+     *               409 if a pending migration fails (nothing imported)
      */
     #[ApiRoute('/backup/import', method: 'POST', admin: true, changes: Changes::KINDS)]
     public static function import(array $datasets): array
     {
         if ($datasets === [] || array_is_list($datasets)) {
-            throw new Error("No dataset to import", 400);
+            throw new ApiError("No dataset to import", 400, 'backup_empty');
         }
 
         $unknown = array_diff(array_keys($datasets), BackupData::names());
         if ($unknown !== []) {
-            throw new Error("Unknown dataset: " . implode(', ', $unknown), 400);
+            throw new ApiError("Unknown dataset: " . implode(', ', $unknown), 400, 'backup_dataset_unknown', ['datasets' => implode(', ', $unknown)]);
         }
+        // Before anything reads the schema (columns and tables of the migrations)
+        self::migrateFirst();
 
         // Every row checked before anything is deleted; a dataset whose table is not
         // there yet (pending migration) is not imported
@@ -119,6 +129,9 @@ final class Backup {
         if (isset($rows['insights'])) {
             $rows['insights'] = self::checkInsights($rows['insights']);
         }
+        if (isset($rows['rule_conditions'])) {
+            $rows['rule_conditions'] = self::checkConditions($rows['rule_conditions']);
+        }
 
         // In place: the rows of a large import are not copied
         $rows = self::dropUnknownUsers($rows);
@@ -130,15 +143,41 @@ final class Backup {
     }
 
     /**
+     * Apply the pending migrations of the database before an import: the database then has
+     * the columns and the keys of the latest schema, which a backup never goes beyond.
+     *
+     * @return void
+     * @throws Error 409 If a migration fails (nothing is imported)
+     */
+    private static function migrateFirst(): void
+    {
+        $migrator = new Migrator(Db::getConnection());
+        if ($migrator->pending() === []) {
+            return;
+        }
+        try {
+            $applied = $migrator->migrate(fn(string $message) => Logger::info("Migration $message"));
+        } catch (RuntimeException $e) {
+            throw new ApiError("The pending database migrations could not be applied, nothing was imported: " . $e->getMessage(), 409,
+                'backup_migration_failed', ['cause' => $e->getMessage()]);
+        }
+        Logger::info("Migrations applied before the import: " . implode(', ', $applied));
+    }
+
+    /**
      * The datasets whose table is there: without insight_alerts before the migration
-     * 2026-11-03_insight_alert.
+     * 2026-11-03_insight_alert, without category_rules and rule_conditions before the
+     * migration 2026-11-29_category_rule, without balance_alerts before the migrations
+     * 2026-12-18_balance_alert and 2026-12-18_bank_account_balance.
      *
      * @param list<string> $names The datasets
      * @return list<string> The datasets available, in the same order
      */
     public static function available(array $names): array
     {
-        return array_values(array_filter($names, fn(string $name): bool => $name !== 'insight_alerts' || InsightAlert::ready()));
+        $ready = ['insight_alerts' => InsightAlert::ready(...), 'category_rules' => Rule::ready(...), 'rule_conditions' => Rule::ready(...),
+            'balance_alerts' => BalanceAlert::ready(...)];
+        return array_values(array_filter($names, fn(string $name): bool => !isset($ready[$name]) || $ready[$name]()));
     }
 
     /**
@@ -175,7 +214,8 @@ final class Backup {
     {
         $dataset = BackupData::DATASETS[$name];
         $columns = implode(', ', array_map(fn(string $column): string => "`$column`", self::columns($name)));
-        $order = implode(', ', array_map(fn(string $key): string => "`$key`", explode(',', $dataset['key'])));
+        // Without the columns of a pending migration (account_number of the deleted transactions)
+        $order = implode(', ', array_map(fn(string $key): string => "`$key`", array_intersect(explode(',', $dataset['key']), self::columns($name))));
         $result = Db::select("SELECT $columns FROM `{$dataset['table']}` ORDER BY $order", "");
 
         $userColumns = BackupData::userColumns($name);
@@ -195,8 +235,9 @@ final class Backup {
      * shown), category_source of the transactions (2026-11-02_category_source: exported
      * as null, not imported), amount of the rules (2026-11-05_rule_amount: exported as
      * null, not imported), note of the budgets (2026-11-06_budget_note: exported as null, not
-     * imported) and comment of the transactions (2026-11-19_transaction_comment: exported as
-     * null, not imported).
+     * imported), comment of the transactions (2026-11-19_transaction_comment: exported as
+     * null, not imported) and account_number of the deleted transactions
+     * (2026-11-25_transaction_account: exported as null, not imported).
      *
      * @param string $name The dataset
      * @return list<string> The columns
@@ -208,6 +249,7 @@ final class Backup {
         $migrated = match ($name) {
             'insights' => ['enabled' => Insight::ready(...), 'position' => Insight::positionReady(...)],
             'transactions' => ['category_source' => Transaction::categorySourceReady(...), 'comment' => Transaction::commentReady(...)],
+            'deleted_transactions' => ['account_number' => Transaction::accountReady(...)],
             'rules' => ['amount' => Category::amountReady(...)],
             'budgets' => ['note' => Budget::noteReady(...)],
             default => [],
@@ -233,10 +275,11 @@ final class Backup {
         $parents = array_column($categories, 2, 0);
         foreach ($categories as $index => [$id, , $parent, , $icon, $color]) {
             if ($parent !== 0 && ($parents[$parent] ?? null) !== 0) {
-                throw new Error("categories: the parent of category $id must be a top-level category of the import", 400);
+                throw new ApiError("categories: the parent of category $id must be a top-level category of the import", 400,
+                    'backup_parent_invalid', ['category' => (int)$id]);
             }
             if (!preg_match(Category::ICON_PATTERN, (string)$icon) || !preg_match(Category::COLOR_PATTERN, (string)$color)) {
-                throw new Error("categories, row " . ($index + 1) . ": invalid icon or color", 400);
+                throw BackupData::rowError('categories', $index + 1, "invalid icon or color");
             }
         }
     }
@@ -256,10 +299,31 @@ final class Backup {
                 [$name, $color, $sql] = Insight::validate((string)$name, (string)$color, (string)$sql);
                 $insights[$index] = [$id, $name, $color, Insight::icon($icon === null ? null : (string)$icon), $sql, $enabled, $position];
             } catch (Error $e) {
-                throw new Error("insights, row " . ($index + 1) . ": " . $e->getMessage(), 400);
+                throw BackupData::rowError('insights', $index + 1, $e->getMessage());
             }
         }
         return $insights;
+    }
+
+    /**
+     * Check the imported conditions of the rules as when they are saved (Carbure\Lib\RuleConditions),
+     * and normalize them the same way.
+     *
+     * @param list<list<mixed>> $conditions The values of the conditions (id, rule, field, operator, value)
+     * @return list<list<mixed>> The values as saved by Rule (label in upper case, amount with 2 decimals...)
+     * @throws Error 400 If a condition is invalid
+     */
+    private static function checkConditions(array $conditions): array
+    {
+        foreach ($conditions as $index => [$id, $rule, $field, $operator, $value]) {
+            try {
+                $condition = RuleConditions::normalize([['field' => $field, 'operator' => $operator, 'value' => $value]])[0];
+                $conditions[$index] = [$id, $rule, $condition['field'], $condition['operator'], $condition['value']];
+            } catch (Error $e) {
+                throw BackupData::rowError('rule_conditions', $index + 1, $e->getMessage());
+            }
+        }
+        return $conditions;
     }
 
     /**
@@ -290,7 +354,7 @@ final class Backup {
 
     /**
      * Drop the rows of the users unknown here, in the datasets that do not give them to
-     * the administrator who imports (drop_unknown_users: insight alerts).
+     * the administrator who imports (drop_unknown_users: insight and balance alerts).
      *
      * @param array<string, list<list<mixed>>> $rows The values of the rows by dataset
      * @return array<string, list<list<mixed>>> The rows, without those of unknown users there
@@ -333,6 +397,7 @@ final class Backup {
             foreach ($rows as $name => $values) {
                 $imported[$name] = self::insert($name, $values);
             }
+            self::afterRules($rows);
             self::afterCategories(isset($rows['categories']));
             if (isset($rows['insights']) || isset($rows['insight_alerts'])) {
                 InsightAlert::dropOrphans();
@@ -341,7 +406,8 @@ final class Backup {
             return $imported;
         } catch (Throwable $e) {
             $db->rollback();
-            throw $e instanceof Error ? $e : new Error("The import failed, nothing was changed: " . $e->getMessage(), 400);
+            throw $e instanceof Error ? $e : new ApiError("The import failed, nothing was changed: " . $e->getMessage(), 400,
+                'backup_import_failed', ['cause' => $e->getMessage()]);
         } finally {
             Db::query("SET FOREIGN_KEY_CHECKS=1");
             Db::execute("SET SESSION sql_mode = ?", "s", $mode);
@@ -372,6 +438,25 @@ final class Backup {
     }
 
     /**
+     * Once the rows are written, keep the two forms of the rules together: imported rules
+     * with conditions rewrite the keyword rules (their conditions without rule dropped);
+     * keyword rules imported alone (a backup made before the migration
+     * 2026-11-29_category_rule) become the rules with conditions.
+     *
+     * @param array<string, list<list<mixed>>> $rows The values of the rows by dataset
+     * @return void
+     */
+    private static function afterRules(array $rows): void
+    {
+        if (isset($rows['category_rules']) || isset($rows['rule_conditions'])) {
+            Rule::dropOrphans();
+            Rule::syncLegacy();
+        } elseif (isset($rows['rules']) && Rule::ready()) {
+            Rule::fromKeywordTable(Db::getConnection());
+        }
+    }
+
+    /**
      * Once the rows are written: category 0 (default category of the transactions)
      * created if the imported categories miss it, the budget alerts of the categories
      * that no longer exist deleted, and every reference to a category checked.
@@ -387,11 +472,16 @@ final class Backup {
             Db::query("DELETE a FROM budget_alert a LEFT JOIN bank_transaction_category c ON c.id = a.category WHERE c.id IS NULL");
         }
         foreach (self::CATEGORY_REFERENCES as [$table, $column, $name]) {
+            if (self::available([$name]) === []) {
+                continue;
+            }
             $missing = Db::select("SELECT DISTINCT t.`$column` AS id FROM `$table` t
                 LEFT JOIN bank_transaction_category c ON c.id = t.`$column` WHERE c.id IS NULL ORDER BY id LIMIT 10", "")->fetch_all(MYSQLI_ASSOC);
             if ($missing !== []) {
-                throw new Error("The $name refer to categories that do not exist: " . implode(', ', array_column($missing, 'id'))
-                    . ". Import the categories that contain them, or the $name with the categories. Nothing was changed.", 400);
+                $ids = implode(', ', array_column($missing, 'id'));
+                throw new ApiError("The $name refer to categories that do not exist: $ids. "
+                    . "Import the categories that contain them, or the $name with the categories. Nothing was changed.", 400,
+                    'backup_categories_missing', ['dataset' => $name, 'categories' => $ids]);
             }
         }
     }

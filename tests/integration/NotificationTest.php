@@ -28,9 +28,9 @@ class NotificationTest extends DatabaseTestCase
         $notifications = Notification::get();
 
         $default = ['push' => true, 'email' => false];
-        // The budget and insight alerts are opt-in: off on every channel
+        // The budget, insight and balance alerts are opt-in: off on every channel
         $off = ['push' => false, 'email' => false];
-        $this->assertSame(['sync' => $default, 'rule' => $default, 'expense' => $default, 'budget' => $off, 'insight' => $off], $notifications['preferences']);
+        $this->assertSame(['sync' => $default, 'rule' => $default, 'expense' => $default, 'budget' => $off, 'insight' => $off, 'scam' => $default, 'balance' => $off], $notifications['preferences']);
         $this->assertSame(100, $notifications['budget_threshold']);
         $this->assertNull($notifications['alert_threshold']);
         $this->assertNull($notifications['budget_category']);
@@ -80,6 +80,8 @@ class NotificationTest extends DatabaseTestCase
             'expense' => ['push' => true, 'email' => true],
             'budget' => ['push' => false, 'email' => false],
             'insight' => ['push' => false, 'email' => false],
+            'scam' => ['push' => true, 'email' => false],
+            'balance' => ['push' => false, 'email' => false],
         ], $notifications['preferences']);
 
         // Saved, and only for this user
@@ -268,6 +270,7 @@ class NotificationTest extends DatabaseTestCase
         FakePushRelay::start();
         FakeSmtpServer::start();
         Db::query("UPDATE bank_transaction_category_keyword SET notify = 1 WHERE keyword = 'EDF'");
+        $this->keywordsChanged();
         Bank::alertRuleMatches([['label' => 'PRLV SEPA EDF', 'amount' => -50.0]]);
         Bank::notifyBankUsers('111@bnp', true);
         $this->assertCount(2, FakePushRelay::requests());
@@ -326,6 +329,7 @@ class NotificationTest extends DatabaseTestCase
     {
         Db::query("UPDATE users SET alert_threshold = 10");
         Db::query("UPDATE bank_transaction_category_keyword SET notify = 1 WHERE keyword = 'EDF'");
+        $this->keywordsChanged();
         foreach (['rule', 'expense'] as $kind) {
             $this->setPreferences(self::ADMIN, $kind, false, true);
             $this->setPreferences(self::USER, $kind, false, true);

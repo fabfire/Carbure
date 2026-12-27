@@ -19,7 +19,7 @@ async function outdated(page) {
 }
 
 test('an administrator is told about a new release, until he hides it', async ({ page, adminPage }) => {
-    const release = { enabled: true, current: '1.9.1', latest: '1.10.0', url: 'https://github.com/ltoinel/Carbure/releases/tag/v1.10.0', available: true, checked_at: '2026-11-01 10:00:00' };
+    const release = { enabled: true, current: '1.9.1', latest: '1.10.0', url: 'https://github.com/carbure-org/Carbure/releases/tag/v1.10.0', available: true, checked_at: '2026-11-01 10:00:00' };
     await page.route('**/api/system/release', route => route.fulfill({ json: release }));
     await page.reload();
 
@@ -29,15 +29,18 @@ test('an administrator is told about a new release, until he hides it', async ({
     await expect(notes).toHaveAttribute('href', release.url);
     await expect(notes).toHaveAttribute('target', '_blank');
 
-    // Hidden for this version, also after a reload
-    await banner.getByRole('button', { name: tr('releaseDismiss') }).click();
+    // Hidden for this version, also after a reload: a close icon, named by its label and tooltip
+    const dismiss = banner.getByRole('button', { name: tr('releaseDismiss') });
+    await expect(dismiss).toHaveAttribute('title', tr('releaseDismiss'));
+    await expect(dismiss).not.toContainText(tr('releaseDismiss'));
+    await dismiss.click();
     await expect(banner).toHaveCount(0);
     await page.reload();
     await expect(page.locator('.schema-banner')).toHaveCount(0);
 
     // A newer release: shown again
     release.latest = '1.11.0';
-    release.url = 'https://github.com/ltoinel/Carbure/releases/tag/v1.11.0';
+    release.url = 'https://github.com/carbure-org/Carbure/releases/tag/v1.11.0';
     await page.reload();
     await expect(page.locator('.release-banner')).toBeVisible();
 });
@@ -68,6 +71,25 @@ test('a user does not see the banners of the administrators', async ({ page, use
     await outdated(page);
     await page.reload();
 
+    await expect(page.locator('.transaction-item').first()).toBeVisible();
+    await expect(page.locator('.schema-banner')).toHaveCount(0);
+});
+
+test('the banners of an administrator are not shown to the next user who logs in (#568)', async ({ page, adminPage }) => {
+    const release = { enabled: true, current: '1.9.1', latest: '1.10.0', url: 'https://github.com/carbure-org/Carbure/releases/tag/v1.10.0', available: true, checked_at: '2026-11-01 10:00:00' };
+    await page.route('**/api/system/release', route => route.fulfill({ json: release }));
+    await outdated(page);
+    await page.reload();
+    await expect(page.locator('.release-banner')).toBeVisible();
+    await expect(page.locator('.schema-banner').filter({ hasText: tr('weakJwtSecret') })).toBeVisible();
+
+    // Logged out, then a member logs in on the same page, without a reload
+    await page.locator('.user-menu-toggle').click();
+    await page.getByRole('menuitem', { name: tr('logout') }).click();
+    await page.getByLabel(tr('username')).fill('marie');
+    await page.getByLabel(tr('password')).fill('marie-password');
+    await page.getByRole('button', { name: tr('loginButton') }).click();
+    await expect(page.locator('.user-menu-name')).toHaveText('marie');
     await expect(page.locator('.transaction-item').first()).toBeVisible();
     await expect(page.locator('.schema-banner')).toHaveCount(0);
 });
@@ -125,6 +147,28 @@ test('the relabeling of the synchronized transactions is off by default, with it
     await expect(page.locator('#config-woob_relabel')).toBeChecked();
 });
 
+test('a setting not set shows the value that applies by default (#670)', async ({ adminPage: page }) => {
+    await openAdministration(page, 'tabSettings');
+    const row = key => page.locator('.config-row').filter({ has: page.locator('code', { hasText: new RegExp(`^${key}$`) }) });
+
+    // Not in e2e.ini: the field stays empty, its default as placeholder and below the key
+    await expect(row('next_month_day').locator('.config-default')).toHaveText(tr('configDefault', { value: '25' }));
+    await expect(page.locator('#config-next_month_day')).toHaveValue('');
+    await expect(page.locator('#config-next_month_day')).toHaveAttribute('placeholder', '25');
+    await expect(page.locator('#config-currency')).toHaveAttribute('placeholder', 'EUR');
+    // A switch not set shows its default: the update check is on
+    await expect(page.locator('#config-update_check')).toBeChecked();
+    await expect(row('update_check').locator('.config-default')).toHaveText(tr('configDefault', { value: tr('configOn') }));
+    await expect(page.locator('.config-actions')).toContainText(tr('configNoChange'));
+
+    // Set in e2e.ini (0): its value, the default still given
+    await expect(page.locator('#config-woob_2fa_wait')).toHaveValue('0');
+    await expect(row('woob_2fa_wait').locator('.config-default')).toHaveText(tr('configDefault', { value: '15' }));
+    await expect(row('woob_2fa_retries').locator('.config-default')).toHaveText(tr('configDefault', { value: '1' }));
+    // No default: nothing shown
+    await expect(row('public_url').locator('.config-default')).toHaveCount(0);
+});
+
 test('an administrator gets the request that starts the synchronization', async ({ adminPage: page }) => {
     await openAdministration(page, 'tabSync');
     await expect(page.getByRole('heading', { name: tr('syncCommandTitle') })).toBeVisible();
@@ -144,7 +188,7 @@ test('an administrator gets the request that starts the synchronization', async 
     await expect(curl).toContainText('/api/bank/sync?account=DEMO0000001%40bnp');
 });
 
-test('the scheduler passes the sync token in a header, the URL token is deprecated', async ({ adminPage: page }) => {
+test('the scheduler passes the sync token in a header, the URL token is deprecated', async ({ adminPage: page, request }) => {
     await openAdministration(page, 'tabSync');
     await page.getByRole('button', { name: tr('syncTokenCreate') }).click();
     const curl = page.locator('.copy-field code').first();
@@ -153,23 +197,24 @@ test('the scheduler passes the sync token in a header, the URL token is deprecat
     await expect(curl).not.toContainText('token=');
     const token = (await curl.textContent()).match(/X-Sync-Token: ([0-9a-f]{48})/)[1];
 
+    // As the scheduler: without the session cookie of the portal (request, not page.request)
     // An account that is not followed: the access is checked, then 404 (no synchronization)
     const sync = '/api/bank/sync?account=unknown%40bank';
 
     // The header: no deprecation
-    let response = await page.request.get(sync, { headers: { 'X-Sync-Token': token } });
+    let response = await request.get(sync, { headers: { 'X-Sync-Token': token } });
     expect(response.status()).toBe(404);
     expect(response.headers()['deprecation']).toBeUndefined();
 
     // The query parameter still works, with the Deprecation and Link headers (RFC 9745)
-    response = await page.request.get(`${sync}&token=${token}`);
+    response = await request.get(`${sync}&token=${token}`);
     expect(response.status()).toBe(404);
     expect(response.headers()['deprecation']).toBe('@1792108800');
     expect(response.headers()['link']).toBe('<https://carbure.org/api/#bank-sync>; rel="deprecation"; type="text/html"');
 
     // A wrong token: refused, in the header or in the URL
-    expect((await page.request.get(sync, { headers: { 'X-Sync-Token': 'wrong' } })).status()).toBe(401);
-    expect((await page.request.get(`${sync}&token=wrong`)).status()).toBe(401);
+    expect((await request.get(sync, { headers: { 'X-Sync-Token': 'wrong' } })).status()).toBe(401);
+    expect((await request.get(`${sync}&token=wrong`)).status()).toBe(401);
 });
 
 test('an administrator configures the SMTP server and sends a test email', async ({ adminPage: page }) => {
@@ -307,5 +352,5 @@ test('the push service unreachable: the status and the registration tell why', a
     const consent = page.getByRole('dialog', { name: tr('pushConsentTitle') });
     await consent.getByLabel(tr('pushConsentAccept')).check();
     await consent.getByRole('button', { name: tr('pushConsentSubmit') }).click();
-    await expect(page.locator('.push-register .push-result[role="alert"]')).toContainText('Push service unreachable');
+    await expect(page.locator('.push-register .push-result[role="alert"]')).toContainText(tr('apiErrors.push_unreachable', { cause: '' }).trim());
 });

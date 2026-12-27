@@ -28,11 +28,12 @@
  */
 
 use Carbure\Lib\Config;
+use Carbure\Resources\Rule;
 
-/** Users of the data set: username => [password, is_admin, firstname, lastname] */
+/** Users of the data set: username => [password, role, firstname, lastname] */
 const E2E_USERS = [
-    'admin' => ['admin-password', 1, 'Ada', 'Admin'],
-    'marie' => ['marie-password', 0, 'Marie', 'Martin'],
+    'admin' => ['admin-password', 'admin', 'Ada', 'Admin'],
+    'marie' => ['marie-password', 'member', 'Marie', 'Martin'],
 ];
 
 /**
@@ -77,9 +78,9 @@ function carbure_e2e_seed($demo = false)
     $conn->query("SET SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO'");
 
     $id = 1;
-    foreach (E2E_USERS as $username => [$password, $admin, $firstname, $lastname]) {
-        $exec("INSERT INTO users (id, username, password, firstname, lastname, email, is_admin, language) VALUES (?, ?, ?, ?, ?, ?, ?, 'fr')",
-            "isssssi", $id++, $username, password_hash($password, PASSWORD_DEFAULT), $firstname, $lastname, "$username@example.com", $admin);
+    foreach (E2E_USERS as $username => [$password, $role, $firstname, $lastname]) {
+        $exec("INSERT INTO users (id, username, password, firstname, lastname, email, role, language) VALUES (?, ?, ?, ?, ?, ?, ?, 'fr')",
+            "issssss", $id++, $username, password_hash($password, PASSWORD_DEFAULT), $firstname, $lastname, "$username@example.com", $role);
     }
 
     $conn->query("INSERT INTO bank_transaction_category (id, name, parent_category, type, icon, color) VALUES
@@ -95,10 +96,11 @@ function carbure_e2e_seed($demo = false)
     $conn->query("INSERT INTO bank_transaction_category_keyword (keyword, category, notify) VALUES
         ('SUPERMARCHE', 2, 0), ('RESTAURANT', 3, 0), ('LOYER', 4, 1), ('SALAIRE', 5, 0)");
 
-    // The fake woob fails for "fail@bank"
-    $conn->query("INSERT INTO bank_account (bank_name, account_number, user_id, last_sync_at, last_sync_status, last_sync_message) VALUES
-        ('bnp', 'DEMO0000001', 1, NOW() - INTERVAL 1 DAY, 'OK', '3 new'),
-        ('bank', 'fail', 1, NULL, NULL, NULL)");
+    // The fake woob fails for "fail@bank" (never synchronized: no balance)
+    $conn->query("INSERT INTO bank_account (bank_name, account_number, user_id, last_sync_at, last_sync_status, last_sync_message,
+                                            balance, balance_currency, balance_at) VALUES
+        ('bnp', 'DEMO0000001', 1, NOW() - INTERVAL 1 DAY, 'OK', '3 new', 1234.56, 'EUR', NOW() - INTERVAL 1 DAY),
+        ('bank', 'fail', 1, NULL, NULL, NULL, NULL, NULL, NULL)");
 
     // Transactions of the current month and of the two previous months
     $transactions = [
@@ -134,6 +136,8 @@ function carbure_e2e_seed($demo = false)
     if ($demo) {
         carbure_demo_data($exec);
     }
+    // The rules with conditions, from the keyword rules above (as the migration 2026-11-29_category_rule)
+    Rule::fromKeywordTable($conn);
 
     $conn->close();
 }
@@ -144,6 +148,7 @@ function carbure_e2e_seed($demo = false)
  * sub-categories with their monthly budgets and rules, seasonal expenses (electricity in
  * winter, school canteen out of the summer, holidays in July), savings, a few purchases
  * left uncategorized and checked transactions except for the current month.
+ * A project tag, #vacances-ete, shows what tags are for.
  * The amounts vary from month to month but are the same at each reset.
  *
  * @param callable $exec Prepared statement runner: ($sql, $types, ...$params)
@@ -279,6 +284,17 @@ function carbure_demo_data(callable $exec)
             }
         }
     }
+
+    // An example tag: the summer holidays of July, a project across several categories
+    // (the trip, the restaurants and the fuel of the stay), already over so archived
+    // unless the current month is July
+    $year = (int)date('n') >= 7 ? (int)date('Y') : (int)date('Y') - 1;
+    $exec("INSERT INTO tag (name, color, start_date, end_date) VALUES ('vacances-ete', 'orange', ?, ?)",
+        "ss", "$year-07-01", "$year-07-31");
+    $exec("INSERT INTO transaction_tag (transaction_id, tag_id)
+           SELECT b.id, g.id FROM bank_transaction b JOIN tag g ON g.name = 'vacances-ete'
+           WHERE b.date BETWEEN ? AND ? AND (b.category = 20 OR (b.category IN (3, 12) AND b.date <= ?))",
+        "sss", "$year-07-01", "$year-07-31", "$year-07-18");
 
     // Insights of the month
     $insights = [

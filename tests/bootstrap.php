@@ -19,12 +19,33 @@
  */
 
 use Carbure\Lib\Config;
+use Carbure\Lib\ScamPrint;
 use Carbure\Lib\WoobRepository;
 
 require_once __DIR__ . '/../src/autoload.php';
 require_once __DIR__ . '/FakePushRelay.php';
 require_once __DIR__ . '/FakeSmtpServer.php';
 require_once __DIR__ . '/integration/DatabaseTestCase.php';
+
+/**
+ * Path of a page of the documentation site (carbure-org/Carbure-docs), which also holds the
+ * reference of the bank profiles and the insight cookbook checked by the tests.
+ *
+ * CARBURE_DOCS_DIR (the docs/ directory of a checkout, set by the CI) is used as is, so that
+ * a missing page fails there; otherwise a checkout of Carbure-docs next to this repository.
+ *
+ * @param string $page Name of the page in docs/ (fonctionnalites.md...)
+ * @return string|null The path, or null when the documentation is not checked out
+ */
+function carbure_docs_page(string $page): ?string
+{
+    $dir = getenv('CARBURE_DOCS_DIR');
+    if ($dir !== false && $dir !== '') {
+        return "$dir/$page";
+    }
+    $path = __DIR__ . "/../../Carbure-docs/docs/$page";
+    return is_file($path) ? $path : null;
+}
 
 // Tests log into logs/carbure_test_YYYYMMDD.log, not into the production logs
 $GLOBALS['SCOPE'] = 'test';
@@ -70,6 +91,9 @@ register_shutdown_function('carbure_test_remove_dir', $carbureTestTmp);
 putenv('CARBURE_PUSH_URL=http://127.0.0.1:1');
 // ...nor GitHub: the latest release is asked to an unreachable address (ReleaseCheck)
 putenv('CARBURE_RELEASE_URL=http://127.0.0.1:1');
+// ...nor ScamPrint, whose referential is kept in the directory of the run (lab option)
+putenv('CARBURE_SCAMPRINT_URL=http://127.0.0.1:1');
+ScamPrint::$cacheFile = carbure_test_tmp('scamprint.json');
 
 // Fake woob CLI (see tests/fixtures/fake-woob.php), with its configuration file of the
 // backends (written by Woob::addBackend()) in the directory of the run

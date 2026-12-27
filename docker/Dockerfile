@@ -1,11 +1,11 @@
 # Carbure: household budget web portal and API, with woob bundled
-# https://github.com/ltoinel/Carbure
+# https://github.com/carbure-org/Carbure
 #
 # Alpine image: the build tools (compilers, headers) stay in the first stage and in
 # temporary packages, the final image only keeps what runs Carbure.
 
 # --- woob and its Python dependencies, built apart --------------------------------
-FROM php:8.5.14-fpm-alpine AS woob
+FROM php:8.6.1-fpm-alpine AS woob
 
 ARG WOOB_VERSION=3.7
 
@@ -30,31 +30,36 @@ RUN python3 -m venv /opt/woob \
 
 # --- Carbure ---------------------------------------------------------------------
 # PHP 8.5.12 at least: earlier versions are vulnerable to PHP2Shell (CVE-2026-109618, CVE-2026-109619)
-FROM php:8.5.14-fpm-alpine
+FROM php:8.6.1-fpm-alpine
 
 # Version of Carbure (the release tag), shown in the portal footer and by /api/health
 ARG CARBURE_VERSION=dev
+# APCu, the PHP cache extension (5.2.0 at least: earlier versions do not build on PHP 8.6)
+ARG APCU_VERSION=5.2.0
 
 LABEL org.opencontainers.image.title="Carbure" \
       org.opencontainers.image.version="${CARBURE_VERSION}" \
       org.opencontainers.image.description="Household budget web portal and API, bank synchronization with woob" \
-      org.opencontainers.image.source="https://github.com/ltoinel/Carbure" \
+      org.opencontainers.image.source="https://github.com/carbure-org/Carbure" \
       org.opencontainers.image.licenses="MIT"
 
 # nginx, Python for woob (with the libraries of its compiled dependencies), gpgv (woob
 # checks the signature of the bank modules it downloads: without it, they are installed
-# unchecked), and the PHP extensions mysqli and APCu (built with temporary packages,
-# removed afterwards);
+# unchecked), and the PHP extensions mysqli, mbstring and APCu (built with temporary packages,
+# removed afterwards; the PHP 8.6 images no longer ship mbstring, which needs oniguruma, nor
+# pecl: APCu is built from its PECL archive);
 # the packages of the base image are upgraded to the security fixes released since
 # hadolint ignore=DL3017,DL3018
 RUN apk upgrade --no-cache \
-    && apk add --no-cache nginx python3 curl ca-certificates gpgv libffi libxml2 libxslt libjpeg-turbo zlib libstdc++ \
-    && apk add --no-cache --virtual .build-deps $PHPIZE_DEPS linux-headers \
-    && docker-php-ext-install mysqli \
-    && pecl install apcu \
-    && docker-php-ext-enable apcu \
+    && apk add --no-cache nginx python3 curl ca-certificates gpgv libffi libxml2 libxslt libjpeg-turbo zlib libstdc++ oniguruma \
+    && apk add --no-cache --virtual .build-deps $PHPIZE_DEPS linux-headers oniguruma-dev \
+    && mkdir -p /usr/src/php/ext/apcu \
+    && curl -fsSL -o /tmp/apcu.tgz "https://pecl.php.net/get/apcu-${APCU_VERSION}.tgz" \
+    && tar -xzf /tmp/apcu.tgz --strip-components=1 -C /usr/src/php/ext/apcu \
+    && rm /tmp/apcu.tgz \
+    && docker-php-ext-install mysqli mbstring apcu \
     && apk del .build-deps \
-    && rm -rf /tmp/pear \
+    && php -r 'exit(extension_loaded("mbstring") && extension_loaded("apcu") ? 0 : 1);' \
     && mkdir -p /run/nginx \
     && ln -sf /dev/stdout /var/log/nginx/access.log \
     && ln -sf /dev/stderr /var/log/nginx/error.log
@@ -76,9 +81,12 @@ COPY --chown=www-data:www-data . .
 
 # Data of the instance in the volume /data, seen by Carbure as data/:
 # conf/ (prod.ini written by the installation wizard), logs/, cache/, woob/
+# carbure-secret on the PATH: woob run by hand in the container (docker exec) still reads
+# the encrypted bank credentials (Carbure gives woob its path in CARBURE_SECRET_TOOL)
 RUN echo "${CARBURE_VERSION#v}" > VERSION \
     && ln -s /data /var/www/carbure/data \
-    && chmod +x docker/entrypoint.sh
+    && chmod +x docker/entrypoint.sh tools/carbure-secret.php \
+    && ln -s /var/www/carbure/tools/carbure-secret.php /usr/local/bin/carbure-secret
 
 # Command run by the synchronization to call woob (its settings live in /data)
 ENV CARBURE_WOOB_PATH="env HOME=/data/woob woob"

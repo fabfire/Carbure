@@ -9,7 +9,7 @@
  *                                                          a bank added with the login "2fa": a
  *                                                          two-factor authentication first, only
  *                                                          on a terminal)
- *        fake-woob.php bank list -b <backend> -f json -s id (their ids and those of the accounts
+ *        fake-woob.php bank list -b <backend> -f json -s id,balance,currency (ids, balances, and those of the accounts
  *                                                          below, except "unlisted@<backend>")
  *        fake-woob.php config info <module> -f json       (settings once installed, like woob 3.7)
  *        fake-woob.php config add <module> carbure_install_probe (installs the module; any
@@ -31,6 +31,8 @@
  * - account "nocoming@bank": the coming transactions fail (code 1), the history works
  * - account "validate@bank": asks a validation in the bank app (even on a terminal) until
  *                          the file carbure-fake-woob-validated exists in its directory
+ * - account "expired@bank": a validation in the bank app not done in time (exit code 1),
+ *                          like woob after waiting for it (creditmutuel, #470)
  * - account "2fa@bank"   : asks a two-factor authentication, only possible when the output
  *                          is a terminal (like woob); otherwise fails with code 1
  * - other accounts       : one JSON array of transactions per line, like woob -f json
@@ -60,16 +62,24 @@ function fake_woob_file(string $name): string
 $account = $argv[3] ?? '';
 
 /**
- * The backend added last in the configuration file of the backends, like woob reads it
+ * A backend of the configuration file of the backends, like woob reads it: the one asked
+ * when it is in the file (its credentials edited in place), else the one added last
  *
+ * @param string|null $backend The backend asked (bank list -b), null for the last one
  * @return array{backend: string, module: string, params: array<string, string>}|null
  */
-function fake_woob_added(): ?array
+function fake_woob_added(?string $backend = null): ?array
 {
     $file = getenv('WOOB_BACKENDS') ?: fake_woob_file('backends');
     $sections = is_file($file) ? parse_ini_file($file, true, INI_SCANNER_RAW) : [];
     if (!$sections) {
         return null;
+    }
+    if ($backend !== null && isset($sections[$backend])) {
+        $params = $sections[$backend];
+        $module = $params['_module'] ?? '';
+        unset($params['_module']);
+        return ['backend' => $backend, 'module' => $module, 'params' => $params];
     }
     $params = end($sections);
     $module = $params['_module'] ?? '';
@@ -217,7 +227,7 @@ if (($argv[1] ?? '') === 'config') {
 if (($argv[1] ?? '') === 'bank' && $type === 'list') {
     $index = array_search('-b', $argv);
     // Without -b: the backend added last (or bnp)
-    $added = fake_woob_added();
+    $added = fake_woob_added($index === false ? null : $argv[$index + 1]);
     $backend = $index === false ? ($added['backend'] ?? 'bnp') : $argv[$index + 1];
     // A bank added with the login "wrong": the bank refuses the connection
     if ($backend === ($added['backend'] ?? null) && ($added['params']['login'] ?? '') === 'wrong') {
@@ -248,11 +258,15 @@ if (($argv[1] ?? '') === 'bank' && $type === 'list') {
         exit(0);
     }
     if (in_array('-s', $argv, true)) {
-        // Only the ids (first step of a synchronization): also the accounts of the tests,
-        // except "unlisted@<backend>"
-        echo json_encode(array_map(fn($account) => ['id' => "$account@$backend", 'balance' => $account === 'DEMO0000001' ? '1234.56' : '250.00', 'type' => $account === '00087654321' ? 2 : 1],
+        // The ids, balances and types (first step of a synchronization): also the accounts of the
+        // tests, except "unlisted@<backend>"; "111" and the demo ones give a balance, "222" a
+        // balance woob could not read; 00087654321 is a savings account, the others checking ones
+        $balances = ['DEMO0000001' => '1234.56', '00087654321' => '5000.00', '111' => '-42.1', '222' => null];
+        echo json_encode(array_map(fn($account) => ['id' => "$account@$backend"]
+                + (array_key_exists($account, $balances) ? ['balance' => $balances[$account], 'currency' => 'EUR'] : [])
+                + ['type' => $account === '00087654321' ? 2 : 1],
             ['DEMO0000001', '00087654321', '1', '111', '123', '222', '333', 'fail', 'empty', 'broken',
-             'forbidden', 'slow', 'nocoming', 'validate', '2fa', 'labelonly'])) . "\n";
+             'forbidden', 'slow', 'nocoming', 'validate', 'expired', '2fa', 'labelonly'])) . "\n";
         exit(0);
     }
     echo json_encode([
@@ -310,6 +324,11 @@ if ($account === 'nocoming@bank' && $type === 'coming') {
 
 if ($account === 'validate@bank' && !is_file(fake_woob_file('validated'))) {
     fwrite(STDERR, "Error(bank): You have to run bank in interactive mode to perform a two-factor authentication\n");
+    exit(1);
+}
+
+if ($account === 'expired@bank') {
+    fwrite(STDERR, "Error(bank): The app validation has expired\n");
     exit(1);
 }
 

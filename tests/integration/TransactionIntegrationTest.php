@@ -2,6 +2,8 @@
 
 use Carbure\Lib\ApiError;
 use Carbure\Lib\Db;
+use Carbure\Lib\Migrator;
+use Carbure\Lib\Schema;
 use Carbure\Resources\Transaction;
 
 class TransactionIntegrationTest extends DatabaseTestCase
@@ -73,6 +75,21 @@ class TransactionIntegrationTest extends DatabaseTestCase
         $this->assertSame(['VIR SALAIRE'], $this->searchLabels(min: '1000,5'));
     }
 
+    public function testSearchTextAsAnAmount()
+    {
+        // #613: an amount typed finds the transactions of this amount, without sign
+        $this->assertSame(['CB SUPERMARCHE'], $this->searchLabels('80'));
+        $this->assertSame(['PRLV SEPA EDF '], $this->searchLabels('-50,00'));
+        $this->assertSame(['VIR SALAIRE'], $this->searchLabels('2 000 €'));
+        $this->assertSame([], $this->searchLabels('50.5'));
+        // A single digit is an amount: 5.00 to 5.99
+        $this->assertSame(['CB SUPERMARCHE ANCIEN'], $this->searchLabels('5'));
+        // The label still: "100" is in "CB 100% BIO" (of 10.00)
+        $this->assertSame(['CB 100% BIO'], $this->searchLabels('100'));
+        // The transactions similar to one: the label only
+        $this->assertSame([], array_column(Transaction::search('80', in: 'label'), 'label'));
+    }
+
     public function testSearchByKind()
     {
         $this->assertSame(['VIR SALAIRE'], $this->searchLabels(kind: 'credit'));
@@ -110,6 +127,7 @@ class TransactionIntegrationTest extends DatabaseTestCase
             'no criterion' => [[], 'search_too_short'],
             'empty criteria' => [['query' => ' ', 'min' => '', 'categories' => ' , '], 'search_too_short'],
             'short text with a criterion' => [['query' => 'a', 'kind' => 'debit'], 'search_too_short'],
+            'single digit in the label only' => [['query' => '5', 'in' => 'label'], 'search_too_short'],
             'negative amount' => [['min' => '-5'], 'search_amount_invalid'],
             'not an amount' => [['max' => 'abc'], 'search_amount_invalid'],
             'min above max' => [['min' => '20', 'max' => '10'], 'search_amount_invalid'],
@@ -288,6 +306,203 @@ class TransactionIntegrationTest extends DatabaseTestCase
         $this->assertCount(1, Transaction::save([$coffee, $coffee, $coffee], self::USER, false));
 
         $this->assertEquals(3, Db::queryOne("SELECT COUNT(*) AS n FROM bank_transaction WHERE label = 'PRLV CAFE DU COIN'", "")['n']);
+    }
+
+    /**
+     * Follow an account of the household.
+     */
+    private function follow(string $bank, string $number): array
+    {
+        Db::execute("INSERT INTO bank_account (bank_name, account_number, label, user_id) VALUES (?, ?, NULL, ?)", "ssi", $bank, $number, self::USER);
+        return ['bank_name' => $bank, 'account_number' => $number];
+    }
+
+    private function fee(): array
+    {
+        return ['type' => 2, 'raw' => 'COTISATION OFFRE ESSENTIEL', 'amount' => -2.5, 'date' => $this->day(5)];
+    }
+
+    private function fees(): array
+    {
+        return Db::select("SELECT uuid, bank_name, account_number FROM bank_transaction WHERE label = 'COTISATION OFFRE ESSENTIEL' ORDER BY account_number", "")
+            ->fetch_all(MYSQLI_ASSOC);
+    }
+
+    public function testSameTransactionOnTwoAccounts()
+    {
+        // #528: the same fee, the same day, on two accounts: one transaction on each
+        $first = $this->follow('cragr', '111');
+        $second = $this->follow('cragr', '222');
+        $this->assertCount(1, Transaction::save([$this->fee()], self::USER, false, $first));
+        $this->assertCount(1, Transaction::save([$this->fee()], self::USER, false, $second));
+        $fees = $this->fees();
+        $this->assertSame(['111', '222'], array_column($fees, 'account_number'));
+        // The UUID does not change: it is unique on each account
+        $uuid = Transaction::prepareAll([$this->fee()])[0]['uuid'];
+        $this->assertSame([$uuid, $uuid], array_column($fees, 'uuid'));
+
+        // Next synchronizations: nothing new, on either account
+        $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, $first));
+        $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, $second));
+        $this->assertCount(2, $this->fees());
+    }
+
+    public function testNoDuplicateWhenTheAccountIsNotAnotherFollowedOne()
+    {
+        $account = $this->follow('cragr', '111');
+        Transaction::save([$this->fee()], self::USER, false, $account);
+
+        // Account edited in Administration (its transactions keep their former origin)
+        Db::query("UPDATE bank_account SET account_number = 'FR76111' WHERE account_number = '111'");
+        $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, ['bank_name' => 'cragr', 'account_number' => 'FR76111']));
+        // An account that is not followed (a file imported without choosing its account)
+        $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, ['bank_name' => null, 'account_number' => 'FR76999']));
+        // A transaction saved without origin
+        Db::query("UPDATE bank_transaction SET bank_name = NULL, account_number = NULL WHERE label = 'COTISATION OFFRE ESSENTIEL'");
+        $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, $this->follow('cragr', '222')));
+        $this->assertCount(1, $this->fees());
+    }
+
+    public function testJointAccountFollowedThroughTwoBankLogins()
+    {
+        // The same account (same number) through the bank logins of two members: saved once
+        $first = $this->follow('cragr', '333');
+        $second = $this->follow('cragr2', '333');
+        $this->assertCount(1, Transaction::save([$this->fee()], self::USER, false, $first));
+        $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, $second));
+        $this->assertCount(1, $this->fees());
+
+        // With a second account having the same fee: one more, still once for the joint account
+        $this->assertCount(1, Transaction::save([$this->fee()], self::USER, false, $this->follow('cragr', '444')));
+        $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, $first));
+        $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, $second));
+        $this->assertSame(['333', '444'], array_column($this->fees(), 'account_number'));
+    }
+
+    public function testTransactionOfTheSecondAccountDeletedStaysDeleted()
+    {
+        $first = $this->follow('cragr', '111');
+        $second = $this->follow('cragr', '222');
+        Transaction::save([$this->fee()], self::USER, false, $first);
+        Transaction::save([$this->fee()], self::USER, false, $second);
+        $id = (int)Db::queryOne("SELECT id FROM bank_transaction WHERE label = 'COTISATION OFFRE ESSENTIEL' AND account_number = '222'", "")['id'];
+        $this->loginAs(self::USER);
+        Transaction::delete($id);
+
+        $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, $second));
+        $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, $first));
+        $this->assertSame(['111'], array_column($this->fees(), 'account_number'));
+    }
+
+    public function testTransactionDeletedOnAnAccountIsStillSavedOnAnother()
+    {
+        // Deleted on the first account before the second one is synchronized
+        $first = $this->follow('cragr', '111');
+        $second = $this->follow('cragr', '222');
+        Transaction::save([$this->fee()], self::USER, false, $first);
+        $this->loginAs(self::USER);
+        Transaction::delete((int)Db::queryOne("SELECT id FROM bank_transaction WHERE label = 'COTISATION OFFRE ESSENTIEL'", "")['id']);
+        $this->assertSame('111', Db::queryOne("SELECT account_number FROM bank_transaction_deleted", "")['account_number']);
+
+        $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, $first));
+        $this->assertCount(1, Transaction::save([$this->fee()], self::USER, false, $second));
+        $this->assertSame(['222'], array_column($this->fees(), 'account_number'));
+
+        // Deleted before the accounts were told apart (no account): deleted on every account
+        Db::query("UPDATE bank_transaction_deleted SET account_number = ''");
+        Db::query("DELETE FROM bank_transaction WHERE label = 'COTISATION OFFRE ESSENTIEL'");
+        $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, $second));
+        $this->assertCount(0, $this->fees());
+    }
+
+    public function testTransactionDeletedWithoutAccountIsNotDeletedOnEveryAccount()
+    {
+        // #568: saved without account (a file imported without choosing its account), then deleted
+        $this->assertCount(1, Transaction::save([$this->fee()], self::USER, false, []));
+        $this->loginAs(self::USER);
+        Transaction::delete((int)Db::queryOne("SELECT id FROM bank_transaction WHERE label = 'COTISATION OFFRE ESSENTIEL'", "")['id']);
+        $this->assertSame(Transaction::DELETED_WITHOUT_ACCOUNT, Db::queryOne("SELECT account_number FROM bank_transaction_deleted", "")['account_number']);
+
+        // Still deleted when received again without account, not on a followed account
+        $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, []));
+        $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, ['bank_name' => null, 'account_number' => 'FR76999']));
+        $this->assertCount(1, Transaction::save([$this->fee()], self::USER, false, $this->follow('cragr', '111')));
+        $this->assertSame(['111'], array_column($this->fees(), 'account_number'));
+    }
+
+    public function testMigrationRunsAgainAfterAFailureBetweenItsTwoChanges()
+    {
+        $migration = '2026-11-25_transaction_account';
+        // #568: the key of the transactions changed, the deleted ones not yet
+        Db::query("ALTER TABLE bank_transaction_deleted DROP PRIMARY KEY, DROP COLUMN account_number, ADD PRIMARY KEY (uuid)");
+        Db::execute("DELETE FROM schema_migrations WHERE version = ?", "s", $migration);
+        $this->resetAccountReady();
+        try {
+            $this->assertSame([$migration], (new Migrator(Db::getConnection()))->migrate());
+            $this->resetAccountReady();
+            $this->assertTrue(Transaction::accountReady());
+            $keys = Db::select("SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()
+                AND TABLE_NAME = 'bank_transaction' AND INDEX_NAME LIKE 'unique_uuid%' GROUP BY INDEX_NAME", "")->fetch_all(MYSQLI_ASSOC);
+            $this->assertSame(['unique_uuid_account'], array_column($keys, 'INDEX_NAME'));
+        } finally {
+            $this->resetAccountReady();
+            (new Migrator(Db::getConnection()))->migrate();
+            $this->resetAccountReady();
+        }
+    }
+
+    /**
+     * Forget the cached state of the schema (read once per request).
+     */
+    private function resetAccountReady()
+    {
+        Schema::forget();
+    }
+
+    public function testMigrationTellsTheAccountsApartOnAnExistingDatabase()
+    {
+        $migration = '2026-11-25_transaction_account';
+        // Back to the schema before the migration: the UUID unique for the household
+        Db::query("ALTER TABLE bank_transaction DROP INDEX unique_uuid_account, ADD UNIQUE KEY unique_uuid (uuid)");
+        Db::query("ALTER TABLE bank_transaction_deleted DROP PRIMARY KEY, DROP COLUMN account_number, ADD PRIMARY KEY (uuid)");
+        Db::execute("DELETE FROM schema_migrations WHERE version = ?", "s", $migration);
+        $this->resetAccountReady();
+        try {
+            // Pending: as before, the same transaction of two accounts is saved once
+            $this->assertFalse(Transaction::accountReady());
+            $first = $this->follow('cragr', '111');
+            $second = $this->follow('cragr', '222');
+            $this->assertCount(1, Transaction::save([$this->fee()], self::USER, false, $first));
+            $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, $second));
+            $this->assertSame(['111'], array_column($this->fees(), 'account_number'));
+            // A deletion is still remembered
+            $this->loginAs(self::USER);
+            Transaction::delete($this->transaction('u1')['id']);
+            $this->assertNotNull(Db::queryOne("SELECT uuid FROM bank_transaction_deleted WHERE uuid = 'u1'", ""));
+            $before = Db::select("SELECT id, uuid, label, amount, bank_name, account_number FROM bank_transaction ORDER BY id", "")->fetch_all(MYSQLI_ASSOC);
+
+            $migrator = new Migrator(Db::getConnection());
+            $this->assertContains($migration, $migrator->pending());
+            $this->assertSame([$migration], $migrator->migrate());
+            $this->resetAccountReady();
+
+            // Every transaction unchanged; the deleted one has no account
+            $this->assertTrue(Transaction::accountReady());
+            $this->assertSame($before, Db::select("SELECT id, uuid, label, amount, bank_name, account_number FROM bank_transaction ORDER BY id", "")->fetch_all(MYSQLI_ASSOC));
+            $this->assertSame('', Db::queryOne("SELECT account_number FROM bank_transaction_deleted WHERE uuid = 'u1'", "")['account_number']);
+
+            // The transaction missing on the second account comes back at its next synchronization, once
+            $this->assertCount(1, Transaction::save([$this->fee()], self::USER, false, $second));
+            $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, $first));
+            $this->assertCount(0, Transaction::save([$this->fee()], self::USER, false, $second));
+            $this->assertSame(['111', '222'], array_column($this->fees(), 'account_number'));
+            $this->assertSame([], $migrator->pending());
+        } finally {
+            // The schema and the migration back, whatever the test left (the other tests rely on them)
+            $this->resetAccountReady();
+            (new Migrator(Db::getConnection()))->migrate();
+            $this->resetAccountReady();
+        }
     }
 
     public function testRecurring()

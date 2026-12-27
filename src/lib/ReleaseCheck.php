@@ -15,12 +15,11 @@
 
 namespace Carbure\Lib;
 
-use Exception;
 
 final class ReleaseCheck {
 
     /** Latest release of Carbure (the tests point CARBURE_RELEASE_URL to their fake answer) */
-    public const URL = 'https://api.github.com/repos/ltoinel/Carbure/releases/latest';
+    public const URL = 'https://api.github.com/repos/carbure-org/Carbure/releases/latest';
 
     /** Environment variable replacing URL in the tests */
     public const TEST_URL_VARIABLE = 'CARBURE_RELEASE_URL';
@@ -61,19 +60,15 @@ final class ReleaseCheck {
     }
 
     /**
-     * Whether the check is on: the setting update_check, on when it is not set.
+     * Whether the check is on: the setting update_check, its default (on) when it is
+     * not set.
      *
      * @return bool
      */
     public static function enabled(): bool
     {
         // Not Config::has(): it takes false ("" in the ini file) for an unset setting
-        try {
-            $value = Config::get('update_check');
-        } catch (Exception $e) {
-            return true;
-        }
-        return filter_var($value, FILTER_VALIDATE_BOOLEAN);
+        return filter_var(Config::value('update_check'), FILTER_VALIDATE_BOOLEAN);
     }
 
     /**
@@ -103,7 +98,7 @@ final class ReleaseCheck {
             return null;
         }
         // The page of the notes, built from the version: never a link taken from the answer
-        return ['version' => $version, 'url' => "https://github.com/ltoinel/Carbure/releases/tag/$tag"];
+        return ['version' => $version, 'url' => "https://github.com/carbure-org/Carbure/releases/tag/$tag"];
     }
 
     /**
