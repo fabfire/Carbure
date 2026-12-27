@@ -98,6 +98,37 @@ class MigratorTest extends DatabaseTestCase
         $this->assertSame([], array_values(array_filter($log, fn($line) => !str_ends_with($line, 'already applied, recorded'))));
     }
 
+    public function testTheForkGetsTheCurrencyOfTheBalancesAndKeepsItsData()
+    {
+        // The accounts of the fork before 2026-12-18: a balance (12,2), no currency
+        Db::query("ALTER TABLE bank_account DROP COLUMN balance_currency, MODIFY COLUMN balance decimal(12,2) DEFAULT NULL");
+        Db::query("INSERT INTO bank_account (bank_name, account_number, label, owner, balance, balance_at, in_balances, account_type, user_id) VALUES
+            ('cic', 'loan', 'Prêt', 'Marie', -9999999999.99, '2026-12-01 07:00:00', 0, 4, " . self::ADMIN . ")");
+        $columns = "SELECT label, owner, balance, balance_at, in_balances, account_type FROM bank_account ORDER BY id";
+        $before = Db::select($columns, "")->fetch_all(MYSQLI_ASSOC);
+        $names = ['2026-12-18_bank_account_balance', '2026-12-19_bank_account_balance_currency'];
+        foreach ($names as $name) {
+            copy(dirname(__DIR__, 2) . "/sql/migrations/$name.sql", "$this->dir/$name.sql");
+        }
+
+        $log = [];
+        $this->assertSame($names, (new Migrator(Db::getConnection(), $this->dir))->migrate(function ($m) use (&$log) { $log[] = $m; }));
+
+        // Upstream finds the balance of the fork: recorded, not run; the fork adds the currency
+        $this->assertContains("$names[0]: already applied, recorded", $log);
+        $this->assertContains("$names[1]: applied", $log);
+        $this->assertSame($before, Db::select($columns, "")->fetch_all(MYSQLI_ASSOC));
+        $type = fn(string $column) => Db::queryOne("SELECT COLUMN_TYPE FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'bank_account' AND COLUMN_NAME = ?", "s", $column)['COLUMN_TYPE'] ?? null;
+        $this->assertSame(['decimal(15,2)', 'char(3)'], [$type('balance'), $type('balance_currency')]);
+
+        // Run again on a schema that has the column: only recorded
+        Db::query("DELETE FROM schema_migrations");
+        $log = [];
+        (new Migrator(Db::getConnection(), $this->dir))->migrate(function ($m) use (&$log) { $log[] = $m; });
+        $this->assertSame(["$names[0]: already applied, recorded", "$names[1]: already applied, recorded"], $log);
+    }
+
     public function testLargestExpenseCountsASplitTransactionOnce()
     {
         // An installation of 1.11 with the starter query, and a query of its own

@@ -498,7 +498,8 @@ INSERT IGNORE INTO `schema_migrations` (`version`) VALUES
 ('2026-11-29_category_rule'),
 ('2026-12-18_user_drop_is_admin'),
 ('2026-12-18_bank_account_balance'),
-('2026-12-18_balance_alert');
+('2026-12-18_balance_alert'),
+('2026-12-19_bank_account_balance_currency');
 
 SET FOREIGN_KEY_CHECKS = 1;
 COMMIT;
